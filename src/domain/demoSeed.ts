@@ -393,6 +393,14 @@ export function createDemoSeedDataset(): WorkspaceDataset {
         confidence: 'Verified',
         extractedRowsCount: 18,
         matchedRowsCount: 18,
+        rawPreviewRows: [
+          ['ISIN', 'Security', 'DP-Client', 'Closing Bal', 'Valuation (₹)'],
+          ['INE467B01029', 'TCS LTD', '12081600-44891203', '240', '10,28,400'],
+          ['INE002A01018', 'RELIANCE INDUSTRIES', '12081600-44891203', '480', '14,30,400'],
+          ['INE075A01022', 'WIPRO LTD', 'IN300214-29845109', '350', '2,03,700'],
+          ['INE018A01030', 'LARSEN & TOUBRO', 'IN300214-29845109', '210', '8,02,200'],
+          ['INE066F01020', 'HINDUSTAN AERONAUTICS', 'IN300214-29845109', '140', '6,24,400'],
+        ],
       },
       {
         id: 'doc-zd-tradebook',
@@ -409,6 +417,14 @@ export function createDemoSeedDataset(): WorkspaceDataset {
         confidence: 'Verified',
         extractedRowsCount: 24,
         matchedRowsCount: 24,
+        rawPreviewRows: [
+          ['Trade Date', 'Symbol', 'Side', 'Qty', 'Price (₹)', 'STT (₹)'],
+          ['2026-10-15', 'KFINTECH', 'SELL', '200', '1,190.00', '238'],
+          ['2026-08-19', 'TCS', 'SELL', '40', '4,180.00', '167'],
+          ['2026-06-14', 'CDSL', 'SELL', '80', '1,620.00', '130'],
+          ['2026-04-08', 'KFINTECH', 'BUY', '450', '940.00', '423'],
+          ['2026-03-11', 'KPITTECH', 'BUY', '320', '1,765.00', '565'],
+        ],
       },
       {
         id: 'doc-hdfc-meera',
@@ -425,6 +441,14 @@ export function createDemoSeedDataset(): WorkspaceDataset {
         confidence: 'Verified',
         extractedRowsCount: 14,
         matchedRowsCount: 14,
+        rawPreviewRows: [
+          ['Trade Date', 'ISIN', 'Scrip', 'Type', 'Qty', 'Rate (₹)'],
+          ['2026-07-24', 'INE090A01021', 'ICICIBANK', 'SELL', '120', '1,295.00'],
+          ['2024-06-18', 'INE397D01024', 'BHARTIARTL', 'BUY', '410', '1,410.00'],
+          ['2024-03-04', 'INE318A01026', 'PIDILITIND', 'BUY', '145', '2,790.00'],
+          ['2023-02-14', 'INE044A01036', 'SUNPHARMA', 'BUY', '340', '1,015.00'],
+          ['2021-07-12', 'INE280A01028', 'TITAN', 'BUY', '260', '1,740.00'],
+        ],
       },
       {
         id: 'doc-cdsl-nov-locked',

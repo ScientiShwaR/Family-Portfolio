@@ -121,15 +121,38 @@ async function startServer() {
         const subject = hdrs.find((h) => h.name.toLowerCase() === 'subject')?.value ?? 'Statement';
         const from = hdrs.find((h) => h.name.toLowerCase() === 'from')?.value ?? '';
         const date = hdrs.find((h) => h.name.toLowerCase() === 'date')?.value ?? '';
-        const parts = msgData.payload?.parts ?? [];
-        const attachments = parts
-          .filter((p) => p.filename && p.body?.attachmentId)
-          .map((p) => ({
-            attachmentId: p.body!.attachmentId!,
-            filename: p.filename!,
-            mimeType: p.mimeType ?? 'application/octet-stream',
-            size: p.body?.size ?? 0,
-          }));
+
+        interface MimePart {
+          filename?: string;
+          mimeType?: string;
+          body?: { attachmentId?: string; size?: number };
+          parts?: MimePart[];
+        }
+        const collectAttachments = (parts: MimePart[] | undefined): Array<{
+          attachmentId: string;
+          filename: string;
+          mimeType: string;
+          size: number;
+        }> => {
+          if (!parts) return [];
+          const found: Array<{ attachmentId: string; filename: string; mimeType: string; size: number }> = [];
+          for (const p of parts) {
+            if (p.filename && p.body?.attachmentId) {
+              found.push({
+                attachmentId: p.body.attachmentId,
+                filename: p.filename,
+                mimeType: p.mimeType ?? 'application/octet-stream',
+                size: p.body.size ?? 0,
+              });
+            }
+            if (p.parts && p.parts.length > 0) {
+              found.push(...collectAttachments(p.parts));
+            }
+          }
+          return found;
+        };
+
+        const attachments = collectAttachments((msgData.payload?.parts ?? []) as MimePart[]);
 
         if (attachments.length > 0) {
           discovered.push({ messageId: m.id, subject, from, date, attachments });
@@ -140,6 +163,58 @@ async function startServer() {
     } catch (error) {
       console.error('Gmail discovery failed:', error);
       res.status(500).json({ error: 'Failed to scan Gmail attachments.' });
+    }
+  });
+
+  // Download an individual Gmail attachment (base64url -> standard base64) for deterministic client parsing
+  app.get('/api/gmail/attachment', requireAuth, async (req: AuthRequest, res) => {
+    const gmailTokenHeader = req.headers['x-gmail-access-token'];
+    const gmailToken = typeof gmailTokenHeader === 'string' ? gmailTokenHeader.trim() : '';
+    const messageId = typeof req.query['messageId'] === 'string' ? req.query['messageId'].trim() : '';
+    const attachmentId =
+      typeof req.query['attachmentId'] === 'string' ? req.query['attachmentId'].trim() : '';
+    const filename =
+      typeof req.query['filename'] === 'string' ? req.query['filename'].trim() : 'statement.pdf';
+    const mimeType =
+      typeof req.query['mimeType'] === 'string'
+        ? req.query['mimeType'].trim()
+        : 'application/octet-stream';
+
+    if (!gmailToken) {
+      res.status(400).json({ error: 'Missing Gmail access token.' });
+      return;
+    }
+    if (!messageId || !attachmentId) {
+      res.status(400).json({ error: 'Both messageId and attachmentId query parameters are required.' });
+      return;
+    }
+
+    try {
+      const attRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { headers: { Authorization: `Bearer ${gmailToken}` } },
+      );
+
+      if (!attRes.ok) {
+        const text = await attRes.text();
+        res.status(attRes.status).json({
+          error: 'Failed to fetch attachment from Gmail API.',
+          detail: text.slice(0, 200),
+        });
+        return;
+      }
+
+      const attJson = (await attRes.json()) as { data?: string; size?: number };
+      const base64Data = (attJson.data ?? '').replace(/-/g, '+').replace(/_/g, '/');
+      res.json({
+        filename,
+        mimeType,
+        size: attJson.size ?? 0,
+        base64Data,
+      });
+    } catch (error) {
+      console.error('Gmail attachment fetch failed:', error);
+      res.status(500).json({ error: 'Unable to fetch Gmail attachment.' });
     }
   });
 

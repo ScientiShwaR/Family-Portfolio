@@ -187,7 +187,7 @@ function extractRowsFromMatrix(
   return { templateDetected, rows, preview };
 }
 
-function parsePlainTextLines(
+export function parsePlainTextLines(
   text: string,
   existingSigs: Set<string>,
   securities: Security[],
@@ -203,35 +203,53 @@ function parsePlainTextLines(
       ? 'NSDL CAS Statement'
       : 'Contract Note / PDF Ledger';
 
-  const knownSymbols = new Map(securities.map((s) => [s.symbol.toUpperCase(), s]));
+  const knownByIsin = new Map(securities.map((s) => [s.isin.toUpperCase(), s]));
+  const knownBySymbol = new Map(securities.map((s) => [s.symbol.toUpperCase(), s]));
   const rows: ParsedCandidateRow[] = [];
   const preview: string[][] = [];
 
-  for (const line of lines) {
-    // Deterministic line pattern: e.g. "2026-11-12 BUY TCS 25 4120.50" or "12/11/2026 RELIANCE BUY 10 2940.00"
-    const dateMatch = line.match(/(\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})/);
-    const matchedSec = Array.from(knownSymbols.values()).find(
-      (s) =>
-        line.toUpperCase().includes(s.isin) ||
-        new RegExp(`\\b${s.symbol}\\b`, 'i').test(line),
-    );
-    if (!matchedSec && !dateMatch) continue;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isinMatch = line.toUpperCase().match(/\b(INE[A-Z0-9]{9})\b/);
+    const matchedSec =
+      (isinMatch ? knownByIsin.get(isinMatch[1]) : undefined) ??
+      Array.from(knownBySymbol.values()).find(
+        (s) =>
+          line.toUpperCase().includes(s.isin) ||
+          new RegExp(`\\b${s.symbol}\\b`, 'i').test(line),
+      );
 
-    const numbers = Array.from(line.matchAll(/\b\d[\d,]*\.?\d*\b/g))
+    // Check multi-line CAS block (ISIN on current line, qty & valuation wrapped onto next line)
+    const blockText =
+      matchedSec && i + 1 < lines.length && !/\bINE[A-Z0-9]{9}\b/i.test(lines[i + 1])
+        ? `${line} ${lines[i + 1]}`
+        : line;
+
+    const dateMatch = blockText.match(/(\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})/);
+    if (!matchedSec && !isinMatch) continue;
+
+    // Extract numbers outside ISIN codes and date strings
+    const sanitizedForNumbers = blockText
+      .replace(/\bINE[A-Z0-9]{9}\b/gi, ' ')
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+      .replace(/\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b/g, ' ');
+    const numbers = Array.from(sanitizedForNumbers.matchAll(/\b\d[\d,]*\.?\d*\b/g))
       .map((m) => parseNumber(m[0]))
-      .filter((n) => n > 0 && n < 10000000);
+      .filter((n) => n > 0 && n < 100000000);
 
-    if (matchedSec && numbers.length >= 2) {
+    if (numbers.length >= 2) {
+      const symbol = matchedSec?.symbol ?? isinMatch![1];
+      const isin = matchedSec?.isin ?? isinMatch![1];
       const tradeDate = dateMatch ? normalizeDate(dateMatch[1]) : '2026-12-01';
-      const type = normalizeTxType(line);
+      const type = normalizeTxType(blockText);
       const quantity = numbers.find((n) => Number.isInteger(n) && n < 100000) ?? numbers[0];
       const pricePerShare = numbers[numbers.length - 1];
-      const sig = buildDuplicateSignature(tradeDate, matchedSec.symbol, type, quantity, pricePerShare);
+      const sig = buildDuplicateSignature(tradeDate, symbol, type, quantity, pricePerShare);
 
       rows.push({
         tradeDate,
-        symbol: matchedSec.symbol,
-        isin: matchedSec.isin,
+        symbol,
+        isin,
         type,
         quantity,
         pricePerShare,
@@ -241,10 +259,13 @@ function parsePlainTextLines(
         exchangeCharges: 12,
         gst: 4,
         isDuplicate: existingSigs.has(sig),
-        confidence: 'Verified',
+        confidence: matchedSec ? 'Verified' : 'Estimated',
       });
       if (preview.length < 8) {
-        preview.push([tradeDate, matchedSec.symbol, type, String(quantity), String(pricePerShare)]);
+        preview.push([tradeDate, symbol, type, String(quantity), String(pricePerShare)]);
+      }
+      if (blockText !== line) {
+        i += 1;
       }
     }
   }

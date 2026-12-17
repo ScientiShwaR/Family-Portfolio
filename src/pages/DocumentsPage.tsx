@@ -1,5 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
+  Download,
+  Eye,
   FileSpreadsheet,
   FileText,
   Lock,
@@ -8,11 +10,12 @@ import {
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { usePortfolio } from '../state/PortfolioProvider.tsx';
+import { usePortfolio, type DiscoveredGmailAttachment } from '../state/PortfolioProvider.tsx';
 import {
   parseFinancialDocument,
   type DocumentParseOutcome,
 } from '../domain/documentParser.ts';
+import type { FinancialDocument } from '../domain/types.ts';
 import { formatDateIN, formatINR } from '../domain/formatters.ts';
 import {
   ConfidenceLabel,
@@ -21,6 +24,7 @@ import {
   SurfaceCard,
   cn,
 } from '../components/ui/Primitives.tsx';
+import { DocumentPreviewModal } from '../components/DocumentPreviewModal.tsx';
 
 export const DocumentsPage: React.FC = () => {
   const {
@@ -28,11 +32,14 @@ export const DocumentsPage: React.FC = () => {
     dataset,
     commitImportedDocument,
     unlockLockedDemoDocument,
+    discoveredGmailAttachments,
     runGmailDiscovery,
+    fetchGmailAttachment,
   } = usePortfolio();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [sourceOrigin, setSourceOrigin] = useState<'Upload' | 'Gmail'>('Upload');
   const [isParsing, setIsParsing] = useState(false);
   const [parseOutcome, setParseOutcome] = useState<DocumentParseOutcome | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
@@ -42,7 +49,9 @@ export const DocumentsPage: React.FC = () => {
   // Locked existing demo document modal
   const [unlockDocId, setUnlockDocId] = useState<string | null>(null);
   const [unlockDocPass, setUnlockDocPass] = useState('');
+  const [previewDoc, setPreviewDoc] = useState<FinancialDocument | null>(null);
   const [isSyncingGmail, setIsSyncingGmail] = useState(false);
+  const [importingAttId, setImportingAttId] = useState<string | null>(null);
   const [gmailResultMsg, setGmailResultMsg] = useState<string | null>(null);
 
   const runParse = async (file: File, pwd?: string) => {
@@ -67,8 +76,24 @@ export const DocumentsPage: React.FC = () => {
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
+      setSourceOrigin('Upload');
       setPasswordInput('');
       void runParse(file);
+    }
+  };
+
+  const handleImportGmailAttachment = async (att: DiscoveredGmailAttachment) => {
+    setImportingAttId(att.attachmentId);
+    try {
+      const file = await fetchGmailAttachment(att);
+      setSourceOrigin('Gmail');
+      setPasswordInput('');
+      await runParse(file);
+      toast.success(`Loaded ${att.filename} into deterministic parser`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to load attachment');
+    } finally {
+      setImportingAttId(null);
     }
   };
 
@@ -93,7 +118,7 @@ export const DocumentsPage: React.FC = () => {
       doc: {
         title: selectedFile.name.replace(/\.[^/.]+$/, ''),
         fileName: selectedFile.name,
-        sourceType: 'Upload',
+        sourceType: sourceOrigin,
         templateType: parseOutcome.templateDetected,
         uploadedAt: new Date().toISOString(),
         fileHash: parseOutcome.fileHash,
@@ -361,6 +386,40 @@ export const DocumentsPage: React.FC = () => {
                 {gmailResultMsg}
               </div>
             )}
+
+            {discoveredGmailAttachments.length > 0 && (
+              <div className="space-y-2 pt-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Ready to Import ({discoveredGmailAttachments.length})
+                </div>
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {discoveredGmailAttachments.map((att) => (
+                    <div
+                      key={`${att.messageId}-${att.attachmentId}`}
+                      className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2.5 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-[var(--text-primary)] truncate">
+                          {att.filename}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)] truncate">
+                          {att.subject}
+                        </div>
+                      </div>
+                      <PrimaryButton
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void handleImportGmailAttachment(att)}
+                        disabled={importingAttId === att.attachmentId}
+                      >
+                        <Download className="h-3 w-3" />
+                        {importingAttId === att.attachmentId ? 'Loading...' : 'Import'}
+                      </PrimaryButton>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <PrimaryButton
@@ -423,21 +482,32 @@ export const DocumentsPage: React.FC = () => {
                     )}
                   </td>
                   <td className="px-4 py-3 text-right">
-                    {doc.status === 'Needs Password' ? (
-                      <PrimaryButton
-                        size="sm"
-                        onClick={() => {
-                          setUnlockDocId(doc.id);
-                          setUnlockDocPass('');
-                        }}
-                      >
-                        Enter Password
-                      </PrimaryButton>
-                    ) : (
-                      <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
-                        #{doc.fileHash.slice(0, 8)}
-                      </span>
-                    )}
+                    <div className="inline-flex items-center justify-end gap-2">
+                      {doc.status === 'Needs Password' ? (
+                        <PrimaryButton
+                          size="sm"
+                          onClick={() => {
+                            setUnlockDocId(doc.id);
+                            setUnlockDocPass('');
+                          }}
+                        >
+                          Enter Password
+                        </PrimaryButton>
+                      ) : (
+                        <>
+                          <span className="text-[11px] text-[var(--text-muted)] font-mono-num hidden sm:inline">
+                            #{doc.fileHash.slice(0, 8)}
+                          </span>
+                          <PrimaryButton
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setPreviewDoc(doc)}
+                          >
+                            <Eye className="h-3.5 w-3.5" /> Inspect
+                          </PrimaryButton>
+                        </>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );
@@ -445,6 +515,9 @@ export const DocumentsPage: React.FC = () => {
           </tbody>
         </table>
       </SurfaceCard>
+
+      {/* Extracted Rows & Hash Evidence Preview Modal */}
+      <DocumentPreviewModal doc={previewDoc} onClose={() => setPreviewDoc(null)} />
 
       {/* Unlock Existing Locked PDF Modal */}
       <ModalShell

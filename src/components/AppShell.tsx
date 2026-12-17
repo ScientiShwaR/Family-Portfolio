@@ -112,7 +112,7 @@ export const AppShell: React.FC<{
   }, [cmdQuery, holdings, dataset.members]);
 
   return (
-    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Desktop Persistent Left Navigation Rail (>= 1024px) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] sticky top-0 h-screen">
         <div className="h-14 px-5 flex items-center justify-between border-b border-[var(--border-hairline)]">
@@ -432,23 +432,25 @@ export const AppShell: React.FC<{
           </div>
 
           <div className="space-y-3 text-xs max-h-72 overflow-y-auto">
-            <div>
-              <div className="text-[var(--text-muted)] mb-1">Workspaces</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {commandResults.matchedPages.map((p) => (
-                  <button
-                    key={p.path}
-                    onClick={() => {
-                      setCommandPaletteOpen(false);
-                      onNavigate(p.path);
-                    }}
-                    className="px-3 py-2 rounded-lg text-left bg-[var(--bg-elevated)] hover:border-[var(--accent-gold)] border border-transparent cursor-pointer"
-                  >
-                    {p.label}
-                  </button>
-                ))}
+            {commandResults.matchedPages.length > 0 && (
+              <div>
+                <div className="text-[var(--text-muted)] mb-1">Workspaces</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {commandResults.matchedPages.map((p) => (
+                    <button
+                      key={p.path}
+                      onClick={() => {
+                        setCommandPaletteOpen(false);
+                        onNavigate(p.path);
+                      }}
+                      className="px-3 py-2 rounded-lg text-left bg-[var(--bg-elevated)] hover:border-[var(--accent-gold)] border border-transparent cursor-pointer"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             {commandResults.matchedHoldings.length > 0 && (
               <div>

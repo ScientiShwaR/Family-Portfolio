@@ -32,6 +32,18 @@ const THEME_STORAGE_KEY = 'fp_theme';
 
 export type OperatingMode = 'demo' | 'authenticated';
 
+export interface DiscoveredGmailAttachment {
+  messageId: string;
+  subject: string;
+  from: string;
+  date: string;
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  isSimulated?: boolean;
+}
+
 function loadDemoDatasetFromStorage(): WorkspaceDataset {
   try {
     const raw = localStorage.getItem(DEMO_STORAGE_KEY);
@@ -96,7 +108,9 @@ interface PortfolioContextValue {
     newPrice?: number;
   }) => Promise<void>;
   unlockLockedDemoDocument: (docId: string, password: string) => Promise<boolean>;
+  discoveredGmailAttachments: DiscoveredGmailAttachment[];
   runGmailDiscovery: () => Promise<{ discovered: number; message: string }>;
+  fetchGmailAttachment: (att: DiscoveredGmailAttachment) => Promise<File>;
   toggleOnboardingStep: (step: number) => Promise<void>;
 }
 
@@ -127,6 +141,9 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [pwaNotificationsEnabled, setPwaNotificationsEnabled] = useState(false);
+  const [discoveredGmailAttachments, setDiscoveredGmailAttachments] = useState<
+    DiscoveredGmailAttachment[]
+  >([]);
 
   // Sync theme to <html>
   useEffect(() => {
@@ -647,6 +664,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               extractedRowsCount: 19,
               matchedRowsCount: 19,
               errorMessage: undefined,
+              rawPreviewRows: d.rawPreviewRows ?? [
+                ['ISIN', 'Security', 'DP-Client', 'Nov Bal', 'Status'],
+                ['INE467B01029', 'TCS LTD', '12081600-44891203', '240', 'Verified'],
+                ['INE002A01018', 'RELIANCE IND', '12081600-44891203', '480', 'Verified'],
+                ['INE040A01034', 'HDFC BANK', '12081600-44891203', '450', 'Verified'],
+                ['INE009A01021', 'INFOSYS LTD', '12081600-44891203', '380', 'Verified'],
+              ],
             }
           : d,
       ),
@@ -679,12 +703,38 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const runGmailDiscovery = async (): Promise<{ discovered: number; message: string }> => {
     if (mode === 'demo') {
+      const simulatedAttachments: DiscoveredGmailAttachment[] = [
+        {
+          messageId: 'demo-msg-zd-dec',
+          subject: 'Zerodha Equity Contract Note — 15 Dec 2026',
+          from: 'no-reply-contractnotes@zerodha.com',
+          date: '2026-12-15',
+          attachmentId: 'demo-att-1',
+          filename: 'Zerodha_ContractNote_Dec2026.csv',
+          mimeType: 'text/csv',
+          size: 4820,
+          isSimulated: true,
+        },
+        {
+          messageId: 'demo-msg-cdsl-dec',
+          subject: 'CDSL Consolidated Account Statement — Dec 2026',
+          from: 'ecas@cdslstatement.com',
+          date: '2026-12-16',
+          attachmentId: 'demo-att-2',
+          filename: 'CDSL_CAS_Dec2026_Update.csv',
+          mimeType: 'text/csv',
+          size: 3640,
+          isSimulated: true,
+        },
+      ];
+      setDiscoveredGmailAttachments(simulatedAttachments);
+
       await commitDatasetChange((prev) => ({
         ...prev,
         emailSources: prev.emailSources.map((e) => ({
           ...e,
           lastSyncAt: new Date().toISOString(),
-          discoveredCount: e.discoveredCount + 1,
+          discoveredCount: e.discoveredCount + simulatedAttachments.length,
         })),
         auditEvents: [
           {
@@ -692,15 +742,15 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             timestamp: new Date().toISOString(),
             actor: 'Demo Mailbox Sync',
             category: 'Import',
-            summary: 'Simulated Gmail incremental scan completed',
+            summary: `Simulated Gmail incremental scan found ${simulatedAttachments.length} attachments`,
             detail: 'Checked Financial/Contract-Notes & CDSL-CAS labels (Demo isolation active).',
           },
           ...prev.auditEvents,
         ],
       }));
       return {
-        discovered: 1,
-        message: 'Simulated mailbox scan checked CDSL-CAS & Contract-Notes labels in Public Demo mode.',
+        discovered: simulatedAttachments.length,
+        message: `Found ${simulatedAttachments.length} simulated broker/CAS attachments ready to import in Public Demo mode.`,
       };
     }
 
@@ -726,11 +776,33 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         subject: string;
         from: string;
         date: string;
-        attachments: Array<{ filename: string }>;
+        attachments: Array<{
+          attachmentId: string;
+          filename: string;
+          mimeType: string;
+          size: number;
+        }>;
       }>;
     };
 
-    const count = data.messages.reduce((s, m) => s + m.attachments.length, 0);
+    const flattened: DiscoveredGmailAttachment[] = [];
+    for (const m of data.messages) {
+      for (const a of m.attachments) {
+        flattened.push({
+          messageId: m.messageId,
+          subject: m.subject,
+          from: m.from,
+          date: m.date,
+          attachmentId: a.attachmentId,
+          filename: a.filename,
+          mimeType: a.mimeType,
+          size: a.size,
+        });
+      }
+    }
+    setDiscoveredGmailAttachments(flattened);
+
+    const count = flattened.length;
     await commitDatasetChange((prev) => {
       const existing = prev.emailSources.find((e) => e.provider === 'Gmail');
       const nextSources = existing
@@ -778,6 +850,56 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       discovered: count,
       message: `Found ${count} attachment(s) across ${data.messages.length} broker/CAS emails.`,
     };
+  };
+
+  const fetchGmailAttachment = async (att: DiscoveredGmailAttachment): Promise<File> => {
+    if (att.isSimulated || mode === 'demo') {
+      const sampleCsv =
+        att.attachmentId === 'demo-att-2'
+          ? [
+              'symbol,isin,trade_date,trade_type,quantity,price,brokerage,stt',
+              'TITAN,INE280A01028,2026-12-16,BUY,12,3560,0,43',
+            ].join('\n')
+          : [
+              'symbol,isin,trade_date,trade_type,quantity,price,brokerage,stt',
+              'INFY,INE009A01021,2026-12-15,BUY,25,1945,0,49',
+              'SUNPHARMA,INE044A01036,2026-12-15,BUY,15,1865,0,28',
+            ].join('\n');
+      return new File([sampleCsv], att.filename, { type: 'text/csv' });
+    }
+
+    const gmailToken = getCachedGmailAccessToken();
+    if (!gmailToken) {
+      throw new Error('Missing Gmail access token. Please sign in with Google again.');
+    }
+
+    const params = new URLSearchParams({
+      messageId: att.messageId,
+      attachmentId: att.attachmentId,
+      filename: att.filename,
+      mimeType: att.mimeType,
+    });
+    const res = await authFetch(`/api/gmail/attachment?${params.toString()}`, {
+      headers: { 'x-gmail-access-token': gmailToken },
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error || 'Unable to download attachment from Gmail');
+    }
+
+    const payload = (await res.json()) as {
+      filename: string;
+      mimeType: string;
+      base64Data: string;
+    };
+    const binary = atob(payload.base64Data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], payload.filename || att.filename, {
+      type: payload.mimeType || att.mimeType || 'application/octet-stream',
+    });
   };
 
   const toggleOnboardingStep = async (step: number) => {
@@ -858,7 +980,9 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         commitImportedDocument,
         resolveReconciliationIssue,
         unlockLockedDemoDocument,
+        discoveredGmailAttachments,
         runGmailDiscovery,
+        fetchGmailAttachment,
         toggleOnboardingStep,
       }}
     >

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Circle, Database, Plus, RotateCcw, Shield } from 'lucide-react';
+import { Building2, CheckCircle2, Circle, Database, Plus, RotateCcw, Shield } from 'lucide-react';
 import { usePortfolio } from '../state/PortfolioProvider.tsx';
 import { formatDateIN, formatINR } from '../domain/formatters.ts';
 import type { Relationship, TaxStatus } from '../domain/types.ts';
@@ -34,11 +34,13 @@ export const FamilyAccountsPage: React.FC<{
     resetDemoData,
     addMember,
     addDematAccount,
+    addBankAccount,
     toggleOnboardingStep,
   } = usePortfolio();
 
   const [memberModal, setMemberModal] = useState(false);
   const [dematModal, setDematModal] = useState(false);
+  const [bankModal, setBankModal] = useState(false);
 
   // Member form
   const [mName, setMName] = useState('');
@@ -55,6 +57,14 @@ export const FamilyAccountsPage: React.FC<{
   const [dDpId, setDDpId] = useState('12081600');
   const [dClientId, setDClientId] = useState('');
   const [dCash, setDCash] = useState('0');
+
+  // Bank form
+  const [bMemberId, setBMemberId] = useState(dataset.members[0]?.id ?? '');
+  const [bBankName, setBBankName] = useState('');
+  const [bAccountNo, setBAccountNo] = useState('');
+  const [bIfsc, setBIfsc] = useState('');
+  const [bPrimary, setBPrimary] = useState(true);
+  const [ifscError, setIfscError] = useState('');
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,6 +104,30 @@ export const FamilyAccountsPage: React.FC<{
     setDematModal(false);
   };
 
+  const handleAddBank = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ifscUpper = bIfsc.trim().toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscUpper)) {
+      setIfscError('Enter valid 11-character IFSC code (e.g. HDFC0000240).');
+      return;
+    }
+    setIfscError('');
+    const digits = bAccountNo.replace(/\D/g, '');
+    const masked =
+      digits.length >= 4 ? `•••• ${digits.slice(-4)}` : `•••• ${bAccountNo.trim().slice(-4)}`;
+    await addBankAccount({
+      memberId: bMemberId,
+      bankName: bBankName.trim(),
+      maskedAccountNo: masked,
+      ifsc: ifscUpper,
+      isPrimary: bPrimary,
+    });
+    setBBankName('');
+    setBAccountNo('');
+    setBIfsc('');
+    setBankModal(false);
+  };
+
   const completedCount = dataset.onboardingCompletedSteps.length;
 
   return (
@@ -104,12 +138,24 @@ export const FamilyAccountsPage: React.FC<{
             Family, Accounts &amp; Operating Environment
           </h1>
           <p className="text-xs sm:text-sm text-[var(--text-muted)] mt-1">
-            Legal PAN ownership boundaries, demat accounts, progressive onboarding, and isolated Public Demo vs. Cloud SQL mode
+            Legal PAN ownership boundaries, demat &amp; bank settlement accounts, progressive onboarding, and Demo vs. Cloud SQL isolation
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <PrimaryButton variant="secondary" size="sm" onClick={() => setMemberModal(true)}>
             <Plus className="h-3.5 w-3.5" /> Add Family Member
+          </PrimaryButton>
+          <PrimaryButton
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setBMemberId(dataset.members[0]?.id ?? '');
+              setIfscError('');
+              setBankModal(true);
+            }}
+            disabled={dataset.members.length === 0}
+          >
+            <Plus className="h-3.5 w-3.5" /> Add Bank Account
           </PrimaryButton>
           <PrimaryButton
             size="sm"
@@ -271,6 +317,67 @@ export const FamilyAccountsPage: React.FC<{
           )}
         </SurfaceCard>
       </div>
+
+      {/* Linked Bank Accounts for Broker Settlement & Dividends */}
+      <SurfaceCard className="p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold flex items-center gap-2">
+              <Building2 className="h-4 w-4 text-[var(--accent-gold)]" />
+              Linked Bank Accounts ({dataset.bankAccounts.length})
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Settlement accounts linked per PAN for dividend payouts, pay-ins, and redemptions
+            </p>
+          </div>
+          <PrimaryButton
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setBMemberId(dataset.members[0]?.id ?? '');
+              setIfscError('');
+              setBankModal(true);
+            }}
+            disabled={dataset.members.length === 0}
+          >
+            <Plus className="h-3.5 w-3.5" /> Add Bank
+          </PrimaryButton>
+        </div>
+        {dataset.bankAccounts.length === 0 ? (
+          <p className="text-xs text-[var(--text-muted)] py-3">
+            No bank settlement accounts added yet.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {dataset.bankAccounts.map((b) => {
+              const owner = dataset.members.find((m) => m.id === b.memberId);
+              return (
+                <div
+                  key={b.id}
+                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-sm text-[var(--text-primary)]">
+                      {b.bankName}
+                    </span>
+                    {b.isPrimary && (
+                      <span className="text-[11px] font-medium text-[var(--positive)]">
+                        Primary Settlement
+                      </span>
+                    )}
+                  </div>
+                  <div className="font-mono-num text-[var(--text-secondary)]">
+                    {b.maskedAccountNo} · IFSC {b.ifsc}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {owner?.name ?? 'Owner'} · {owner?.pan ?? ''}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </SurfaceCard>
 
       {/* Immutable Audit History */}
       <SurfaceCard className="p-5 space-y-3">
@@ -460,6 +567,85 @@ export const FamilyAccountsPage: React.FC<{
               Cancel
             </PrimaryButton>
             <PrimaryButton type="submit">Link Demat Account</PrimaryButton>
+          </div>
+        </form>
+      </ModalShell>
+
+      {/* Add Bank Account Modal */}
+      <ModalShell
+        open={bankModal}
+        onClose={() => setBankModal(false)}
+        title="Add Linked Bank Account"
+        subtitle="Only masked account digits and IFSC are stored for dividend & ledger reconciliation."
+      >
+        <form onSubmit={handleAddBank} className="space-y-4 text-xs">
+          <label className="space-y-1 block">
+            <span className="text-[var(--text-muted)]">Account Holder (Member)</span>
+            <select
+              value={bMemberId}
+              onChange={(e) => setBMemberId(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+            >
+              {dataset.members.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} ({m.pan})
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1 block">
+              <span className="text-[var(--text-muted)]">Bank Name</span>
+              <input
+                type="text"
+                value={bBankName}
+                onChange={(e) => setBBankName(e.target.value)}
+                placeholder="e.g. HDFC Bank"
+                required
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+              />
+            </label>
+            <label className="space-y-1 block">
+              <span className="text-[var(--text-muted)]">IFSC Code</span>
+              <input
+                type="text"
+                value={bIfsc}
+                onChange={(e) => setBIfsc(e.target.value.toUpperCase())}
+                placeholder="HDFC0000240"
+                maxLength={11}
+                required
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-num uppercase"
+              />
+            </label>
+          </div>
+          <label className="space-y-1 block">
+            <span className="text-[var(--text-muted)]">Account Number (Masked automatically)</span>
+            <input
+              type="text"
+              value={bAccountNo}
+              onChange={(e) => setBAccountNo(e.target.value)}
+              placeholder="Last 4 digits or full account no"
+              required
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-num"
+            />
+          </label>
+          {ifscError && <p className="text-[var(--negative)]">{ifscError}</p>}
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={bPrimary}
+              onChange={(e) => setBPrimary(e.target.checked)}
+              className="rounded border-[var(--border-hairline)]"
+            />
+            <span className="text-[var(--text-secondary)]">
+              Mark as primary dividend &amp; broker settlement bank
+            </span>
+          </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <PrimaryButton type="button" variant="secondary" onClick={() => setBankModal(false)}>
+              Cancel
+            </PrimaryButton>
+            <PrimaryButton type="submit">Save Bank Account</PrimaryButton>
           </div>
         </form>
       </ModalShell>

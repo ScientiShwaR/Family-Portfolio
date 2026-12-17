@@ -23,6 +23,7 @@ import {
 import { AllocationBarList } from '../components/charts/WealthCharts.tsx';
 
 type GroupDimension = 'none' | 'sector' | 'marketCap' | 'memberName' | 'brokerName';
+type SavedViewPreset = 'all' | 'grandfathered' | 'ltcg' | 'top5' | 'incomplete';
 
 const columnHelper = legacyCreateColumnHelper<HoldingPosition>();
 
@@ -40,14 +41,36 @@ export const PortfolioPage: React.FC<{
   const [groupBy, setGroupBy] = useState<GroupDimension>('none');
   const [sectorFilter, setSectorFilter] = useState<string | null>(null);
   const [capFilter, setCapFilter] = useState<string | 'ALL'>('ALL');
-  const [showMissingCostOnly, setShowMissingCostOnly] = useState(false);
+  const [savedView, setSavedView] = useState<SavedViewPreset>('all');
+
+  const top5Keys = useMemo(() => {
+    const scoped =
+      selectedMemberId === 'ALL'
+        ? holdings
+        : holdings.filter((h) => h.memberId === selectedMemberId);
+    return new Set(
+      [...scoped]
+        .sort((a, b) => b.marketValue - a.marketValue)
+        .slice(0, 5)
+        .map((h) => h.key),
+    );
+  }, [holdings, selectedMemberId]);
 
   const filteredHoldings = useMemo(() => {
     return holdings.filter((h) => {
       if (selectedMemberId !== 'ALL' && h.memberId !== selectedMemberId) return false;
       if (sectorFilter && h.sector !== sectorFilter) return false;
       if (capFilter !== 'ALL' && h.marketCap !== capFilter) return false;
-      if (showMissingCostOnly && h.unknownCostQuantity <= 0) return false;
+      if (savedView === 'incomplete' && h.unknownCostQuantity <= 0) return false;
+      if (
+        savedView === 'grandfathered' &&
+        !h.openLots.some((lot) => lot.isGrandfathered || lot.acquisitionDate < '2018-02-01')
+      ) {
+        return false;
+      }
+      if (savedView === 'ltcg' && h.ltcgEligibleQty <= 0) return false;
+      if (savedView === 'top5' && !top5Keys.has(h.key)) return false;
+
       if (search.trim()) {
         const q = search.trim().toLowerCase();
         return (
@@ -60,7 +83,7 @@ export const PortfolioPage: React.FC<{
       }
       return true;
     });
-  }, [holdings, selectedMemberId, sectorFilter, capFilter, showMissingCostOnly, search]);
+  }, [holdings, selectedMemberId, sectorFilter, capFilter, savedView, top5Keys, search]);
 
   const columns = useMemo(
     () => [
@@ -263,46 +286,63 @@ export const PortfolioPage: React.FC<{
             ))}
           </div>
 
-          {/* Search, Grouping & Filter Bar */}
-          <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[var(--border-hairline)]">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="h-4 w-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter by symbol, ISIN, broker, or member..."
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-9 pr-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-gold)]"
-              />
+          {/* Saved Analytical Views & Search/Group Bar */}
+          <div className="space-y-3 pt-2 border-t border-[var(--border-hairline)]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', 'All Holdings'],
+                  ['grandfathered', 'Pre-2018 Grandfathered'],
+                  ['ltcg', 'LTCG Eligible'],
+                  ['top5', 'Top 5 Concentration'],
+                  ['incomplete', 'Incomplete Cost'],
+                ] as const
+              ).map(([presetId, label]) => (
+                <button
+                  key={presetId}
+                  onClick={() => setSavedView(presetId)}
+                  className={cn(
+                    'px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap',
+                    savedView === presetId
+                      ? presetId === 'incomplete'
+                        ? 'border-[var(--warning)] bg-[var(--warning-soft)] text-[var(--warning)]'
+                        : 'border-[var(--accent-gold)] bg-[var(--accent-gold-soft)] text-[var(--accent-gold)]'
+                      : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <select
-                value={groupBy}
-                onChange={(e) => setGroupBy(e.target.value as GroupDimension)}
-                aria-label="Group holdings by dimension"
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-gold)]"
-              >
-                <option value="none">Group: Flat Positions</option>
-                <option value="sector">Group: Sector</option>
-                <option value="marketCap">Group: Market Cap</option>
-                <option value="memberName">Group: Family Member</option>
-                <option value="brokerName">Group: Broker</option>
-              </select>
-            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="h-4 w-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Filter by symbol, ISIN, broker, or member..."
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-9 pr-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-gold)]"
+                />
+              </div>
 
-            <button
-              onClick={() => setShowMissingCostOnly((p) => !p)}
-              className={cn(
-                'px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap',
-                showMissingCostOnly
-                  ? 'border-[var(--warning)] bg-[var(--warning-soft)] text-[var(--warning)]'
-                  : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]',
-              )}
-            >
-              Incomplete Cost Only
-            </button>
+              <div className="flex items-center gap-1.5">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <select
+                  value={groupBy}
+                  onChange={(e) => setGroupBy(e.target.value as GroupDimension)}
+                  aria-label="Group holdings by dimension"
+                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-gold)]"
+                >
+                  <option value="none">Group: Flat Positions</option>
+                  <option value="sector">Group: Sector</option>
+                  <option value="marketCap">Group: Market Cap</option>
+                  <option value="memberName">Group: Family Member</option>
+                  <option value="brokerName">Group: Broker</option>
+                </select>
+              </div>
+            </div>
           </div>
         </SurfaceCard>
       </div>
@@ -319,7 +359,7 @@ export const PortfolioPage: React.FC<{
                 setSearch('');
                 setSectorFilter(null);
                 setCapFilter('ALL');
-                setShowMissingCostOnly(false);
+                setSavedView('all');
               }}
             >
               Reset Filters

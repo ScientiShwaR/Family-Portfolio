@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { usePortfolio } from '../state/PortfolioProvider.tsx';
 import { formatINR, formatPct } from '../domain/formatters.ts';
 import {
@@ -14,7 +14,7 @@ import {
 } from '../components/charts/WealthCharts.tsx';
 
 export const IntelligencePage: React.FC = () => {
-  const { analytics, setSelectedHoldingKey, dataset, selectedMemberId } = usePortfolio();
+  const { analytics, holdings, setSelectedHoldingKey, dataset, selectedMemberId } = usePortfolio();
   const [allocTab, setAllocTab] = useState<'sector' | 'broker' | 'vintage' | 'member'>('sector');
 
   const {
@@ -42,6 +42,38 @@ export const IntelligencePage: React.FC = () => {
     selectedMemberId === 'ALL'
       ? dataset.dematAccounts
       : dataset.dematAccounts.filter((d) => d.memberId === selectedMemberId);
+
+  const topSectors = bySector.slice(0, 4).map((s) => s.label);
+  const memberComparison = useMemo(() => {
+    const membersToShow =
+      selectedMemberId === 'ALL'
+        ? dataset.members
+        : dataset.members.filter((m) => m.id === selectedMemberId);
+
+    return membersToShow.map((m) => {
+      const mHoldings = holdings.filter((h) => h.memberId === m.id);
+      const equityVal = mHoldings.reduce((s, h) => s + h.marketValue, 0);
+      const knownCostPnl = mHoldings.reduce(
+        (s, h) => s + (h.marketValueKnownCost - h.costBasisKnown),
+        0,
+      );
+      const hasIncomplete = mHoldings.some((h) => h.unknownCostQuantity > 0);
+      const sectorWeights = topSectors.map((sec) => {
+        const secVal = mHoldings
+          .filter((h) => h.sector === sec)
+          .reduce((s, h) => s + h.marketValue, 0);
+        return equityVal > 0 ? (secVal / equityVal) * 100 : 0;
+      });
+      return {
+        member: m,
+        positionsCount: mHoldings.length,
+        equityVal,
+        knownCostPnl,
+        hasIncomplete,
+        sectorWeights,
+      };
+    });
+  }, [dataset.members, holdings, selectedMemberId, topSectors]);
 
   return (
     <div className="space-y-6">
@@ -235,6 +267,73 @@ export const IntelligencePage: React.FC = () => {
           </div>
         </SurfaceCard>
       </div>
+
+      {/* Member × Sector Comparison Matrix */}
+      <SurfaceCard className="overflow-x-auto">
+        <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold">Member &times; Sector Comparison Matrix</h2>
+            <p className="text-xs text-[var(--text-muted)]">
+              Side-by-side PAN equity value, unrealised gain completeness, and top-sector exposure weights
+            </p>
+          </div>
+          <span className="text-xs text-[var(--text-muted)] font-mono-num">
+            {memberComparison.length} Legal Entity / PAN(s)
+          </span>
+        </div>
+        <table className="w-full text-xs">
+          <thead className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/50 text-[var(--text-muted)]">
+            <tr>
+              <th className="text-left px-4 py-3 font-medium whitespace-nowrap">Member &amp; PAN</th>
+              <th className="text-right px-4 py-3 font-medium whitespace-nowrap">Positions</th>
+              <th className="text-right px-4 py-3 font-medium whitespace-nowrap">Equity Value</th>
+              <th className="text-right px-4 py-3 font-medium whitespace-nowrap">Unrealised P&amp;L</th>
+              {topSectors.map((sec) => (
+                <th key={sec} className="text-right px-4 py-3 font-medium whitespace-nowrap">
+                  {sec}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {memberComparison.map((row) => (
+              <tr key={row.member.id} className="hover:bg-[var(--bg-elevated)]/40">
+                <td className="px-4 py-3">
+                  <div className="font-medium text-[var(--text-primary)]">{row.member.name}</div>
+                  <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
+                    {row.member.pan} · {row.member.taxStatus}
+                  </div>
+                </td>
+                <td className="px-4 py-3 text-right font-mono-num">{row.positionsCount}</td>
+                <td className="px-4 py-3 text-right font-mono-num font-semibold">
+                  {formatINR(row.equityVal)}
+                </td>
+                <td className="px-4 py-3 text-right font-mono-num">
+                  {row.hasIncomplete ? (
+                    <span className="text-[var(--warning)]">Incomplete*</span>
+                  ) : (
+                    <span
+                      className={
+                        row.knownCostPnl >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                      }
+                    >
+                      {formatINR(row.knownCostPnl, { showPlus: true })}
+                    </span>
+                  )}
+                </td>
+                {row.sectorWeights.map((wt, idx) => (
+                  <td
+                    key={topSectors[idx]}
+                    className="px-4 py-3 text-right font-mono-num text-[var(--text-secondary)]"
+                  >
+                    {wt > 0 ? `${wt.toFixed(1)}%` : '—'}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </SurfaceCard>
     </div>
   );
 };

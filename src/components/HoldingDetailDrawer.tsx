@@ -1,8 +1,10 @@
-import React from 'react';
-import { AlertTriangle, FileText, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Eye, FileText, X } from 'lucide-react';
 import { usePortfolio } from '../state/PortfolioProvider.tsx';
 import { formatDateIN, formatINR, formatPct, formatQty } from '../domain/formatters.ts';
+import type { FinancialDocument } from '../domain/types.ts';
 import { ConfidenceLabel, PrimaryButton, SurfaceCard, cn } from './ui/Primitives.tsx';
+import { DocumentPreviewModal } from './DocumentPreviewModal.tsx';
 
 export const HoldingDetailDrawer: React.FC<{
   onNavigateToDocuments?: () => void;
@@ -14,6 +16,8 @@ export const HoldingDetailDrawer: React.FC<{
     dataset,
     realizedEvents,
   } = usePortfolio();
+
+  const [previewDoc, setPreviewDoc] = useState<FinancialDocument | null>(null);
 
   if (!selectedHolding) return null;
 
@@ -265,22 +269,24 @@ export const HoldingDetailDrawer: React.FC<{
           {/* Realized Disposals */}
           {holdingRealized.length > 0 && (
             <div>
-              <h3 className="text-sm font-semibold mb-2.5">Realised Disposals (FIFO Matched)</h3>
+              <h3 className="text-sm font-semibold mb-2.5">Realised Disposals &amp; Closed Lots (FIFO)</h3>
               <SurfaceCard className="divide-y divide-[var(--border-hairline)]">
                 {holdingRealized.map((ev) => (
                   <div key={ev.id} className="p-3.5 flex items-center justify-between gap-4 text-xs">
                     <div>
                       <div className="font-medium text-[var(--text-primary)]">
-                        Sold {formatQty(ev.quantity)} on {formatDateIN(ev.sellDate)} · {ev.gainType}
+                        Sold {formatQty(ev.quantity)} on {formatDateIN(ev.sellDate)} @{' '}
+                        {formatINR(ev.salePricePerShare, { decimals: 2 })} · {ev.gainType}
                       </div>
                       <div className="text-[var(--text-muted)] mt-0.5">
-                        Bought {formatDateIN(ev.buyDate)} · {ev.financialYear}
+                        Bought {formatDateIN(ev.buyDate)} @ {formatINR(ev.costPerShareUsed, { decimals: 2 })} ·{' '}
+                        {ev.holdingDays}d · {ev.financialYear}
                         {ev.isGrandfatheredApplied ? ' · 112A Grandfathered' : ''}
                       </div>
                     </div>
                     <div
                       className={cn(
-                        'font-mono-num font-semibold',
+                        'font-mono-num font-semibold shrink-0',
                         ev.gainLoss >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]',
                       )}
                     >
@@ -354,7 +360,12 @@ export const HoldingDetailDrawer: React.FC<{
             ) : (
               <SurfaceCard className="divide-y divide-[var(--border-hairline)]">
                 {docs.map((doc) => (
-                  <div key={doc.id} className="p-3.5 flex items-center justify-between gap-3 text-xs">
+                  <button
+                    key={doc.id}
+                    type="button"
+                    onClick={() => setPreviewDoc(doc)}
+                    className="w-full p-3.5 flex items-center justify-between gap-3 text-xs text-left hover:bg-[var(--bg-elevated)]/60 transition-colors cursor-pointer"
+                  >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <FileText className="h-4 w-4 text-[var(--accent-gold)] shrink-0" />
                       <div className="min-w-0">
@@ -364,14 +375,20 @@ export const HoldingDetailDrawer: React.FC<{
                         </div>
                       </div>
                     </div>
-                    <ConfidenceLabel confidence={doc.confidence} compact />
-                  </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <ConfidenceLabel confidence={doc.confidence} compact />
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-gold)]">
+                        <Eye className="h-3.5 w-3.5" /> Inspect
+                      </span>
+                    </div>
+                  </button>
                 ))}
               </SurfaceCard>
             )}
           </div>
         </div>
       </aside>
+      <DocumentPreviewModal doc={previewDoc} onClose={() => setPreviewDoc(null)} />
     </div>
   );
 };
