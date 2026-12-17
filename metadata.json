@@ -1,0 +1,6 @@
+{
+  "name": "Family Portfolio",
+  "description": "Personal and family investment management system for Indian listed equities with multi-PAN portfolio consolidation, deterministic statement parsing, reconciliation, and capital gains tax intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
