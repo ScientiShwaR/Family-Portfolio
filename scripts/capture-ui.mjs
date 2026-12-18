@@ -18,21 +18,23 @@ const { chromium } = await import('playwright');
 function resolveExecutablePath() {
   const defaultExec = chromium.executablePath();
   if (fs.existsSync(defaultExec)) return undefined;
-  if (!fs.existsSync(defaultCache)) return undefined;
 
-  for (const dir of fs.readdirSync(defaultCache)) {
-    if (dir.startsWith('chromium_headless_shell')) {
-      const candidate = path.join(
-        defaultCache,
-        dir,
-        'chrome-headless-shell-linux64',
-        'chrome-headless-shell',
-      );
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    if (dir.startsWith('chromium-')) {
-      const candidate = path.join(defaultCache, dir, 'chrome-linux64', 'chrome');
-      if (fs.existsSync(candidate)) return candidate;
+  for (const baseDir of [defaultCache, '/ms-playwright']) {
+    if (!fs.existsSync(baseDir)) continue;
+    for (const dir of fs.readdirSync(baseDir)) {
+      if (dir.startsWith('chromium_headless_shell')) {
+        const candidate = path.join(
+          baseDir,
+          dir,
+          'chrome-headless-shell-linux64',
+          'chrome-headless-shell',
+        );
+        if (fs.existsSync(candidate)) return candidate;
+      }
+      if (dir.startsWith('chromium-')) {
+        const candidate = path.join(baseDir, dir, 'chrome-linux64', 'chrome');
+        if (fs.existsSync(candidate)) return candidate;
+      }
     }
   }
   return undefined;
@@ -91,6 +93,8 @@ async function captureOverlay(page, filename, targetViewport = { width: 1440, he
       [data-sonner-toaster] { display: none !important; }
       aside[aria-label="Holding evidence and FIFO lots"],
       aside[aria-label="Holding evidence and FIFO lots"] > div,
+      div.fixed.inset-0.z-50 > aside,
+      div.fixed.inset-0.z-50 > aside > div,
       [role="dialog"],
       [role="dialog"] > div,
       [role="dialog"] > div > div {
@@ -109,13 +113,13 @@ async function captureOverlay(page, filename, targetViewport = { width: 1440, he
   });
   await page.waitForTimeout(120);
 
-  const neededHeight = await page.evaluate(() => {
+  const neededHeight = await page.evaluate((minH) => {
     const overlay = document.querySelector(
-      'aside[aria-label="Holding evidence and FIFO lots"], [role="dialog"] > div',
+      'aside[aria-label="Holding evidence and FIFO lots"], div.fixed.inset-0.z-50 > aside, [role="dialog"] > div',
     );
     const rect = overlay ? overlay.getBoundingClientRect() : null;
-    return Math.ceil(Math.max(900, (rect?.height ?? 800) + 96));
-  });
+    return Math.ceil(Math.max(minH, (rect?.height ?? 750) + 96));
+  }, targetViewport.height);
 
   await page.setViewportSize({ width: targetViewport.width, height: neededHeight });
   await page.waitForTimeout(120);
@@ -250,25 +254,50 @@ async function main() {
   await settle(page, 200);
 
   // 16: Mobile Overview (390x844 Dark)
+  const mobileViewport = { width: 390, height: 844 };
   const mobileCtx = await browser.newContext({
-    viewport: { width: 390, height: 844 },
+    viewport: mobileViewport,
     isMobile: true,
     hasTouch: true,
   });
   const mPage = await mobileCtx.newPage();
+  mPage.on('pageerror', (err) => consoleErrors.push(`mobile pageerror: ${err.message}`));
+
   await mPage.goto(BASE_URL, { waitUntil: 'networkidle' });
   await mPage.evaluate(() => localStorage.setItem('fp_theme', 'dark'));
   await mPage.reload({ waitUntil: 'networkidle' });
   await settle(mPage, 350);
   await captureFullPage(mPage, '16-mobile-overview-dark.png');
 
-  // 17: Mobile Portfolio Touch List + More Bottom Sheet
+  // 17: Mobile Portfolio Touch List (390x844 Dark)
   await mPage
     .locator('nav[aria-label="Mobile navigation"] button', { hasText: 'Portfolio' })
     .click();
   await settle(mPage, 250);
   await captureFullPage(mPage, '17-mobile-portfolio-dark.png');
 
+  // 19: Mobile Holding Evidence Drawer (TCS)
+  await mPage.locator('div.lg\\:hidden button', { hasText: 'TCS' }).first().click();
+  await mPage.waitForSelector('aside[aria-label="Holding evidence and FIFO lots"]');
+  await captureOverlay(mPage, '19-mobile-holding-drawer-tcs-dark.png', mobileViewport);
+  await mPage.getByRole('button', { name: 'Close holding detail' }).click();
+  await settle(mPage, 150);
+
+  // 20: Mobile Activity Ledger (390x844 Dark)
+  await mPage
+    .locator('nav[aria-label="Mobile navigation"] button', { hasText: 'Activity' })
+    .click();
+  await settle(mPage, 250);
+  await captureFullPage(mPage, '20-mobile-activity-dark.png');
+
+  // 23: Mobile Attention & Reconciliation Queue (390x844 Dark)
+  await mPage
+    .locator('nav[aria-label="Mobile navigation"] button', { hasText: 'Attention' })
+    .click();
+  await settle(mPage, 250);
+  await captureFullPage(mPage, '23-mobile-attention-dark.png');
+
+  // 18: Mobile More Bottom Sheet (390x844 Dark)
   await mPage
     .locator('nav[aria-label="Mobile navigation"] button', { hasText: 'More' })
     .click();
@@ -278,6 +307,49 @@ async function main() {
     path: path.join(OUT_DIR, '18-mobile-more-sheet-dark.png'),
     fullPage: false,
   });
+
+  // 21: Mobile Intelligence (via More Sheet)
+  await mPage.locator('[role="dialog"] button', { hasText: 'Intelligence' }).click();
+  await settle(mPage, 300);
+  await captureFullPage(mPage, '21-mobile-intelligence-dark.png');
+
+  // 22: Mobile Tax Intelligence (via More Sheet)
+  await mPage.locator('nav[aria-label="Mobile navigation"] button', { hasText: 'More' }).click();
+  await mPage.waitForSelector('[role="dialog"]');
+  await mPage.locator('[role="dialog"] button', { hasText: 'Tax' }).click();
+  await settle(mPage, 250);
+  await captureFullPage(mPage, '22-mobile-tax-dark.png');
+
+  // 24: Mobile Documents & Gmail Scan (via More Sheet)
+  await mPage.locator('nav[aria-label="Mobile navigation"] button', { hasText: 'More' }).click();
+  await mPage.waitForSelector('[role="dialog"]');
+  await mPage.locator('[role="dialog"] button', { hasText: 'Documents' }).click();
+  await settle(mPage, 250);
+  await captureFullPage(mPage, '24-mobile-documents-dark.png');
+
+  // 25: Mobile Family & Accounts (via More Sheet)
+  await mPage.locator('nav[aria-label="Mobile navigation"] button', { hasText: 'More' }).click();
+  await mPage.waitForSelector('[role="dialog"]');
+  await mPage.locator('[role="dialog"] button', { hasText: 'Family & Accounts' }).click();
+  await settle(mPage, 250);
+  await captureFullPage(mPage, '25-mobile-family-accounts-dark.png');
+
+  // 26: Mobile Notifications Drawer (Bell icon in mobile top bar)
+  await mPage.locator('header.lg\\:hidden button[aria-label="Notifications"]').click();
+  await mPage.waitForSelector('div.fixed.inset-0.z-50 > aside');
+  await captureOverlay(mPage, '26-mobile-notifications-drawer-dark.png', mobileViewport);
+  await mPage.locator('div.fixed.inset-0.z-50 > aside button').first().click();
+  await settle(mPage, 150);
+
+  // 27: Mobile Overview in Light Theme (via More Sheet theme toggle + Home tab)
+  await mPage.locator('nav[aria-label="Mobile navigation"] button', { hasText: 'Home' }).click();
+  await settle(mPage, 200);
+  await mPage.locator('nav[aria-label="Mobile navigation"] button', { hasText: 'More' }).click();
+  await mPage.waitForSelector('[role="dialog"]');
+  await mPage.locator('[role="dialog"] button', { hasText: 'Theme' }).click();
+  await mPage.getByRole('button', { name: 'Close modal' }).click();
+  await settle(mPage, 250);
+  await captureFullPage(mPage, '27-mobile-overview-light.png');
 
   await browser.close();
 
