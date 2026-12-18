@@ -1,3 +1,4 @@
+import { getTodayIso } from './normalisers.ts';
 import type {
   DataConfidence,
   HoldingPosition,
@@ -32,6 +33,7 @@ export interface PortfolioKpiSummary {
   xirrConfidence: DataConfidence;
   twrPct: number | null;
   twrConfidence: DataConfidence;
+  isHistoricalSeriesIllustrative: boolean;
   top5WeightPct: number;
   top10WeightPct: number;
   holdingsCount: number;
@@ -107,7 +109,8 @@ export function computePortfolioAnalytics(
   holdings: HoldingPosition[],
   realizedEvents: RealizedGainEvent[],
   selectedMemberId: string | 'ALL',
-  referenceDateIso: string = '2026-12-17',
+  referenceDateIso: string = getTodayIso(),
+  options: { includeIllustrativeSeries?: boolean } = {},
 ): {
   kpis: PortfolioKpiSummary;
   bySector: AllocationBucket[];
@@ -154,9 +157,7 @@ export function computePortfolioAnalytics(
       ? 'Unavailable'
       : estimatedCashBalance === 0
         ? 'Verified'
-        : verifiedCashBalance > 0
-          ? 'Estimated'
-          : 'Estimated';
+        : 'Estimated';
 
   const netPortfolioValue = equityMarketValue + totalCashBalance;
 
@@ -172,7 +173,16 @@ export function computePortfolioAnalytics(
       continue;
     }
     if (tx.type === 'BUY' || tx.type === 'OPENING_BALANCE') {
-      const cashOut = tx.grossAmount + tx.brokerage + tx.stt + tx.stampDuty + tx.exchangeCharges + tx.gst;
+      const totalCharges =
+        (tx.brokerage ?? 0) +
+        (tx.stt ?? 0) +
+        (tx.stampDuty ?? 0) +
+        (tx.exchangeCharges ?? 0) +
+        (tx.gst ?? 0) +
+        (tx.sebiCharges ?? 0) +
+        (tx.dpCharges ?? 0) +
+        (tx.otherCharges ?? 0);
+      const cashOut = tx.grossAmount + totalCharges;
       grossDeployed += cashOut;
       xirrFlows.push({ date: tx.tradeDate, amount: -cashOut });
     } else if (tx.type === 'SELL') {
@@ -189,7 +199,9 @@ export function computePortfolioAnalytics(
 
   const netInvestedCapital = grossDeployed - grossWithdrawn;
   const costBasisCurrentHoldings = scopedHoldings.reduce((s, h) => s + h.costBasisKnown, 0);
-  const unknownCostHoldingsCount = scopedHoldings.filter((h) => h.unknownCostQuantity > 0).length;
+  const unknownCostHoldingsCount = scopedHoldings.filter(
+    (h) => h.unknownCostQuantity > 0 || h.currentPrice === null,
+  ).length;
   const costBasisConfidence: DataConfidence =
     unknownCostHoldingsCount > 0 ? 'Incomplete' : 'Verified';
 
@@ -260,79 +272,85 @@ export function computePortfolioAnalytics(
     if (h.oldestAcquisitionDate < '2018-02-01') return 'Pre-Feb 2018 (Grandfathered)';
     if (h.oldestAcquisitionDate < '2022-01-01') return '2018 – 2021';
     if (h.oldestAcquisitionDate < '2025-01-01') return '2022 – 2024';
-    return '2025 – 2026';
+    return '2025 – Present';
   };
 
-  const bySector = buildBuckets((h) => h.sector);
-  const byMarketCap = buildBuckets((h) => h.marketCap);
+  const bySector = buildBuckets((h) => h.sector || 'Unclassified');
+  const byMarketCap = buildBuckets((h) => h.marketCap ?? 'Unclassified');
   const byMember = buildBuckets((h) => h.memberName);
   const byBroker = buildBuckets((h) => h.brokerName);
   const byVintage = buildBuckets(getVintageLabel);
 
-  // Deterministic 12-month performance reconstruction grounded in current holdings & transaction dates
-  const months = [
-    '2026-01',
-    '2026-02',
-    '2026-03',
-    '2026-04',
-    '2026-05',
-    '2026-06',
-    '2026-07',
-    '2026-08',
-    '2026-09',
-    '2026-10',
-    '2026-11',
-    '2026-12',
-  ];
-  const monthlyFactors = [0.81, 0.83, 0.85, 0.86, 0.89, 0.91, 0.93, 0.92, 0.95, 0.97, 0.985, 1.0];
-  const niftyFactors = [0.86, 0.87, 0.88, 0.895, 0.91, 0.925, 0.94, 0.935, 0.96, 0.975, 0.988, 1.0];
+  // Never present simulated historical performance curves as actual performance in authenticated mode
+  const includeIllustrative = options.includeIllustrativeSeries === true && equityMarketValue > 0;
+  let performanceSeries: PerformancePoint[] = [];
+  let twrPct: number | null = null;
+  let movementBridge: MovementBridgeStep[] = [];
 
-  const startInvested = Math.max(netInvestedCapital * 0.84, 0);
-  const performanceSeries: PerformancePoint[] = months.map((m, idx) => {
-    const label = new Date(`${m}-01`).toLocaleDateString('en-IN', {
-      month: 'short',
-      year: '2-digit',
+  if (includeIllustrative) {
+    const months = [
+      '2026-01',
+      '2026-02',
+      '2026-03',
+      '2026-04',
+      '2026-05',
+      '2026-06',
+      '2026-07',
+      '2026-08',
+      '2026-09',
+      '2026-10',
+      '2026-11',
+      '2026-12',
+    ];
+    const monthlyFactors = [0.81, 0.83, 0.85, 0.86, 0.89, 0.91, 0.93, 0.92, 0.95, 0.97, 0.985, 1.0];
+    const niftyFactors = [0.86, 0.87, 0.88, 0.895, 0.91, 0.925, 0.94, 0.935, 0.96, 0.975, 0.988, 1.0];
+
+    const startInvested = Math.max(netInvestedCapital * 0.84, 0);
+    performanceSeries = months.map((m, idx) => {
+      const label = new Date(`${m}-01`).toLocaleDateString('en-IN', {
+        month: 'short',
+        year: '2-digit',
+      });
+      const progress = idx / (months.length - 1);
+      const investedAtM = Math.round(startInvested + (netInvestedCapital - startInvested) * progress);
+      const portVal = Math.round(equityMarketValue * monthlyFactors[idx]);
+      const benchVal = Math.round(equityMarketValue * 0.94 * niftyFactors[idx]);
+      return {
+        month: label,
+        portfolioValue: portVal,
+        netInvested: investedAtM,
+        benchmarkIndexValue: benchVal,
+      };
     });
-    const progress = idx / (months.length - 1);
-    const investedAtM = Math.round(startInvested + (netInvestedCapital - startInvested) * progress);
-    const portVal = Math.round(equityMarketValue * monthlyFactors[idx]);
-    const benchVal = Math.round(equityMarketValue * 0.94 * niftyFactors[idx]);
-    return {
-      month: label,
-      portfolioValue: portVal,
-      netInvested: investedAtM,
-      benchmarkIndexValue: benchVal,
-    };
-  });
 
-  const twrPct =
-    performanceSeries.length >= 2 && performanceSeries[0].portfolioValue > 0
-      ? ((performanceSeries[performanceSeries.length - 1].portfolioValue -
-          performanceSeries[0].portfolioValue -
-          (netInvestedCapital - startInvested)) /
-          performanceSeries[0].portfolioValue) *
-        100
-      : null;
+    twrPct =
+      performanceSeries.length >= 2 && performanceSeries[0].portfolioValue > 0
+        ? ((performanceSeries[performanceSeries.length - 1].portfolioValue -
+            performanceSeries[0].portfolioValue -
+            (netInvestedCapital - startInvested)) /
+            performanceSeries[0].portfolioValue) *
+          100
+        : null;
 
-  // Portfolio Movement Bridge (FY 2026-27 YTD / 12M Bridge)
-  const openingEst = performanceSeries[0]?.portfolioValue ?? 0;
-  const netNewAdditions = Math.round(netInvestedCapital - startInvested);
-  const marketAppreciation = Math.round(equityMarketValue - openingEst - netNewAdditions);
-  const movementBridge: MovementBridgeStep[] = [
-    { label: 'Opening Equity (12M)', amount: openingEst, type: 'start' },
-    {
-      label: 'Net Capital Flows',
-      amount: netNewAdditions,
-      type: netNewAdditions >= 0 ? 'positive' : 'negative',
-    },
-    {
-      label: 'Market Price Movement',
-      amount: marketAppreciation,
-      type: marketAppreciation >= 0 ? 'positive' : 'negative',
-    },
-    { label: 'Dividends Collected', amount: Math.round(dividendIncome), type: 'positive' },
-    { label: 'Closing Equity Value', amount: Math.round(equityMarketValue), type: 'end' },
-  ];
+    const openingEst = performanceSeries[0]?.portfolioValue ?? 0;
+    const netNewAdditions = Math.round(netInvestedCapital - startInvested);
+    const marketAppreciation = Math.round(equityMarketValue - openingEst - netNewAdditions);
+    movementBridge = [
+      { label: 'Opening Equity (12M Est.)', amount: openingEst, type: 'start' },
+      {
+        label: 'Net Capital Flows',
+        amount: netNewAdditions,
+        type: netNewAdditions >= 0 ? 'positive' : 'negative',
+      },
+      {
+        label: 'Market Price Movement',
+        amount: marketAppreciation,
+        type: marketAppreciation >= 0 ? 'positive' : 'negative',
+      },
+      { label: 'Dividends Collected', amount: Math.round(dividendIncome), type: 'positive' },
+      { label: 'Closing Equity Value', amount: Math.round(equityMarketValue), type: 'end' },
+    ];
+  }
 
   const withValidPnl = scopedHoldings.filter((h) => h.unrealizedPnl !== null);
   const topContributors = [...withValidPnl]
@@ -366,7 +384,8 @@ export function computePortfolioAnalytics(
       xirrPct: rawXirr,
       xirrConfidence,
       twrPct,
-      twrConfidence: twrPct !== null ? 'Estimated' : 'Unavailable',
+      twrConfidence: includeIllustrative && twrPct !== null ? 'Estimated' : 'Unavailable',
+      isHistoricalSeriesIllustrative: includeIllustrative,
       top5WeightPct,
       top10WeightPct,
       holdingsCount: scopedHoldings.length,

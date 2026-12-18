@@ -95,7 +95,7 @@ export const PortfolioPage: React.FC<{
             <div className="min-w-[165px]">
               <div className="font-medium text-[var(--text-primary)]">{row.symbol}</div>
               <div className="text-[11px] text-[var(--text-muted)] truncate max-w-[200px]">
-                {row.sector} · {row.marketCap}
+                {row.sector} · {row.marketCap ?? 'Unclassified'}
               </div>
             </div>
           );
@@ -199,7 +199,7 @@ export const PortfolioPage: React.FC<{
     if (groupBy === 'none') return null;
     const map = new Map<string, HoldingPosition[]>();
     for (const h of filteredHoldings) {
-      const key = h[groupBy];
+      const key = h[groupBy] ?? 'Unclassified';
       const arr = map.get(key) ?? [];
       arr.push(h);
       map.set(key, arr);

@@ -255,7 +255,23 @@ export const ActivityPage: React.FC = () => {
                   const sec = secByIsin.get(tx.isin);
                   const mem = memberById.get(tx.memberId);
                   const dem = dematById.get(tx.dematAccountId);
-                  const otherCharges = tx.brokerage + tx.stampDuty + tx.exchangeCharges + tx.gst;
+                  const allChargesNull =
+                    tx.brokerage === null &&
+                    tx.stt === null &&
+                    tx.stampDuty === null &&
+                    tx.exchangeCharges === null &&
+                    tx.gst === null &&
+                    (tx.sebiCharges ?? null) === null &&
+                    (tx.dpCharges ?? null) === null &&
+                    (tx.otherCharges ?? null) === null;
+                  const otherCharges =
+                    (tx.brokerage ?? 0) +
+                    (tx.stampDuty ?? 0) +
+                    (tx.exchangeCharges ?? 0) +
+                    (tx.gst ?? 0) +
+                    (tx.sebiCharges ?? 0) +
+                    (tx.dpCharges ?? 0) +
+                    (tx.otherCharges ?? 0);
                   return (
                     <tr key={tx.id} className="hover:bg-[var(--bg-elevated)]/50">
                       <td className="px-4 py-3 font-mono-num whitespace-nowrap">
@@ -285,7 +301,9 @@ export const ActivityPage: React.FC = () => {
                         {tx.isUnknownCost ? 'Unknown' : formatINR(tx.pricePerShare, { decimals: 2 })}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-num text-[var(--text-muted)]">
-                        {formatINR(tx.stt)} / {formatINR(otherCharges)}
+                        {allChargesNull
+                          ? '—'
+                          : `${formatINR(tx.stt)} / ${formatINR(otherCharges)}`}
                       </td>
                       <td
                         className={cn(

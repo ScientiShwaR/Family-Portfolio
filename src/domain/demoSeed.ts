@@ -6,6 +6,8 @@ import type { WorkspaceDataset } from './types.ts';
  */
 export function createDemoSeedDataset(): WorkspaceDataset {
   return {
+    holdingSnapshots: [],
+    cashMovements: [],
     members: [
       {
         id: 'mem-ishwar',

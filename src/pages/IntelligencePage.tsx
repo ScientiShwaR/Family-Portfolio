@@ -137,9 +137,17 @@ export const IntelligencePage: React.FC = () => {
           <div>
             <h2 className="text-base font-semibold mb-1">12-Month Portfolio Value Bridge</h2>
             <p className="text-xs text-[var(--text-muted)] mb-5">
-              Decomposing equity change into net purchases, market appreciation, and dividends
+              {kpis.isHistoricalSeriesIllustrative
+                ? 'Illustrative decomposition into net purchases, market appreciation, and dividends'
+                : 'Historical valuation bridge requires verified historical EOD price feeds'}
             </p>
-            <MovementBridgeChart steps={movementBridge} />
+            {movementBridge.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                Historical bridge unavailable (only verified cost &amp; transaction figures are shown).
+              </div>
+            ) : (
+              <MovementBridgeChart steps={movementBridge} />
+            )}
           </div>
           <div className="mt-5 pt-3 border-t border-[var(--border-hairline)] text-xs text-[var(--text-muted)] flex items-center justify-between">
             <span>Valuation Basis: Closing NSE/BSE Quotes</span>

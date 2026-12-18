@@ -5,42 +5,93 @@ import { toast } from 'sonner';
 import {
   auth,
   authFetch,
-  getCachedGmailAccessToken,
+  getCachedGoogleAccessToken,
+  refreshGoogleWorkspaceAccess,
   signInWithGoogle,
   signOutGoogle,
 } from '../lib/firebase.ts';
 import { createDemoSeedDataset } from '../domain/demoSeed.ts';
 import { runFifoTaxEngine } from '../domain/fifoTaxEngine.ts';
 import { computePortfolioAnalytics } from '../domain/analyticsEngine.ts';
-import { buildReconciliationOverview } from '../domain/reconciliationEngine.ts';
+import { buildReconciliationOverview, reconcileSnapshotsAgainstHoldings } from '../domain/reconciliationEngine.ts';
+import {
+  parseFinancialDocument,
+  type DocumentParseOutcome,
+  type ParsedCandidateRow,
+} from '../domain/documentParser.ts';
+import {
+  formatSourceLocationLabel,
+  toNormalisedExtractionRecord,
+} from '../domain/statementAdapters.ts';
+import { getTodayIso, isValidIsin, roundMoney } from '../domain/normalisers.ts';
 import type {
+  CashMovement,
   CorporateAction,
   DematAccount,
   BankAccount,
+  ExtractionRun,
   FamilyMember,
   FinancialDocument,
   HoldingPosition,
+  HoldingSnapshot,
+  NormalisedExtractionRecord,
   PanTaxSummary,
   ReconciliationIssue,
   Transaction,
+  TransactionType,
   WorkspaceDataset,
 } from '../domain/types.ts';
-import type { ParsedCandidateRow } from '../domain/documentParser.ts';
+
+function makeId(prefix: string): string {
+  const uuid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${uuid}`;
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 const DEMO_STORAGE_KEY = 'fp_demo_dataset_v1';
 const THEME_STORAGE_KEY = 'fp_theme';
 
 export type OperatingMode = 'demo' | 'authenticated';
 
+export interface GmailProvenancePayload {
+  messageId?: string;
+  threadId?: string;
+  attachmentId?: string;
+  sender?: string;
+  forwardedFrom?: string;
+  subject?: string;
+  receivedAt?: string;
+  labels?: string[];
+  emailSourceId?: string;
+}
+
 export interface DiscoveredGmailAttachment {
   messageId: string;
+  threadId?: string;
   subject: string;
   from: string;
+  forwardedFrom?: string;
   date: string;
+  labels?: string[];
   attachmentId: string;
   filename: string;
   mimeType: string;
   size: number;
+  alreadyImported?: boolean;
+  existingDocumentId?: string;
   isSimulated?: boolean;
 }
 
@@ -93,11 +144,30 @@ interface PortfolioContextValue {
   addBankAccount: (bank: Omit<BankAccount, 'id'>) => Promise<void>;
   addTransaction: (tx: Omit<Transaction, 'id'>) => Promise<void>;
   addCorporateAction: (ca: Omit<CorporateAction, 'id'>) => Promise<void>;
+  acquireAndArchiveDocument: (params: {
+    file: File;
+    sourceType: 'Upload' | 'Gmail';
+    memberId?: string;
+    dematAccountId?: string;
+    parseOutcome: DocumentParseOutcome;
+    isPasswordProtected?: boolean;
+    gmailProvenance?: GmailProvenancePayload;
+  }) => Promise<{ documentId: string; archiveStatus: string; duplicate: boolean }>;
+  retryDriveArchive: (docId: string, file?: File) => Promise<{ archiveStatus: string }>;
+  downloadOriginalDocument: (doc: FinancialDocument) => Promise<void>;
+  reextractFromDriveOriginal: (
+    doc: FinancialDocument,
+    password?: string,
+  ) => Promise<DocumentParseOutcome>;
   commitImportedDocument: (params: {
     doc: Omit<FinancialDocument, 'id'>;
     rows: ParsedCandidateRow[];
     memberId: string;
     dematAccountId: string;
+    file?: File;
+    existingDocumentId?: string;
+    gmailProvenance?: GmailProvenancePayload;
+    extractionRun?: Omit<ExtractionRun, 'id' | 'documentId'>;
   }) => Promise<void>;
   resolveReconciliationIssue: (params: {
     issueId: string;
@@ -109,7 +179,14 @@ interface PortfolioContextValue {
   }) => Promise<void>;
   unlockLockedDemoDocument: (docId: string, password: string) => Promise<boolean>;
   discoveredGmailAttachments: DiscoveredGmailAttachment[];
-  runGmailDiscovery: () => Promise<{ discovered: number; message: string }>;
+  gmailNextPageToken?: string;
+  gmailQuery: string;
+  runGmailDiscovery: (options?: {
+    q?: string;
+    pageToken?: string;
+    append?: boolean;
+    afterIsoDate?: string;
+  }) => Promise<{ discovered: number; nextPageToken?: string; message: string }>;
   fetchGmailAttachment: (att: DiscoveredGmailAttachment) => Promise<File>;
   toggleOnboardingStep: (step: number) => Promise<void>;
 }
@@ -144,6 +221,8 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [discoveredGmailAttachments, setDiscoveredGmailAttachments] = useState<
     DiscoveredGmailAttachment[]
   >([]);
+  const [gmailNextPageToken, setGmailNextPageToken] = useState<string | undefined>(undefined);
+  const [gmailQuery, setGmailQuery] = useState<string>('');
 
   // Sync theme to <html>
   useEffect(() => {
@@ -219,7 +298,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         body: JSON.stringify({ dataset: nextDataset }),
       });
       if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        const errBody = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          dataset?: WorkspaceDataset | null;
+        };
+        if (res.status === 409 && errBody.dataset) {
+          queryClient.setQueryData(['private-workspace', firebaseUser?.uid], errBody.dataset);
+        }
         throw new Error(errBody.error || 'Failed to save to Cloud SQL');
       }
       const data = (await res.json()) as { dataset: WorkspaceDataset };
@@ -235,6 +320,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const emptyPrivateFallback: WorkspaceDataset = useMemo(
     () => ({
+      workspaceVersion: 1,
       members: [],
       dematAccounts: [],
       bankAccounts: [],
@@ -242,6 +328,8 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       transactions: [],
       corporateActions: [],
       documents: [],
+      holdingSnapshots: [],
+      cashMovements: [],
       emailSources: [],
       reconciliationIssues: [],
       auditEvents: [],
@@ -307,14 +395,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addMember = async (member: Omit<FamilyMember, 'id'>) => {
-    const id = `mem-${Date.now()}`;
+    const id = makeId('mem');
     await commitDatasetChange((prev) => ({
       ...prev,
       members: [...prev.members, { ...member, id }],
       onboardingCompletedSteps: Array.from(new Set([...prev.onboardingCompletedSteps, 1, 2])),
       auditEvents: [
         {
-          id: `aud-${Date.now()}`,
+          id: makeId('aud'),
           timestamp: new Date().toISOString(),
           actor: mode === 'demo' ? 'Demo User' : firebaseUser?.email ?? 'Owner',
           category: 'Account',
@@ -329,14 +417,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addDematAccount = async (demat: Omit<DematAccount, 'id'>) => {
-    const id = `demat-${Date.now()}`;
+    const id = makeId('demat');
     await commitDatasetChange((prev) => ({
       ...prev,
       dematAccounts: [...prev.dematAccounts, { ...demat, id }],
       onboardingCompletedSteps: Array.from(new Set([...prev.onboardingCompletedSteps, 3])),
       auditEvents: [
         {
-          id: `aud-${Date.now()}`,
+          id: makeId('aud'),
           timestamp: new Date().toISOString(),
           actor: mode === 'demo' ? 'Demo User' : firebaseUser?.email ?? 'Owner',
           category: 'Account',
@@ -351,13 +439,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addBankAccount = async (bank: Omit<BankAccount, 'id'>) => {
-    const id = `bank-${Date.now()}`;
+    const id = makeId('bank');
     await commitDatasetChange((prev) => ({
       ...prev,
       bankAccounts: [...prev.bankAccounts, { ...bank, id }],
       auditEvents: [
         {
-          id: `aud-${Date.now()}`,
+          id: makeId('aud'),
           timestamp: new Date().toISOString(),
           actor: mode === 'demo' ? 'Demo User' : firebaseUser?.email ?? 'Owner',
           category: 'Account',
@@ -372,13 +460,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addTransaction = async (tx: Omit<Transaction, 'id'>) => {
-    const id = `tx-${Date.now()}`;
+    const id = makeId('tx');
     await commitDatasetChange((prev) => ({
       ...prev,
       transactions: [...prev.transactions, { ...tx, id }],
       auditEvents: [
         {
-          id: `aud-${Date.now()}`,
+          id: makeId('aud'),
           timestamp: new Date().toISOString(),
           actor: mode === 'demo' ? 'Demo User' : firebaseUser?.email ?? 'Owner',
           category: 'Correction',
@@ -393,13 +481,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addCorporateAction = async (ca: Omit<CorporateAction, 'id'>) => {
-    const id = `ca-${Date.now()}`;
+    const id = makeId('ca');
     await commitDatasetChange((prev) => ({
       ...prev,
       corporateActions: [...prev.corporateActions, { ...ca, id }],
       auditEvents: [
         {
-          id: `aud-${Date.now()}`,
+          id: makeId('aud'),
           timestamp: new Date().toISOString(),
           actor: mode === 'demo' ? 'Demo User' : firebaseUser?.email ?? 'Owner',
           category: 'Corporate Action',
@@ -413,102 +501,804 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     toast.success(`Corporate action applied to ${ca.symbol}`);
   };
 
+  const ensureGoogleToken = async (interactive = false): Promise<string | null> => {
+    const existing = getCachedGoogleAccessToken();
+    if (existing) return existing;
+    if (!interactive) return null;
+    return await refreshGoogleWorkspaceAccess();
+  };
+
+  const acquireAndArchiveDocument = async ({
+    file,
+    sourceType,
+    memberId,
+    dematAccountId,
+    parseOutcome,
+    isPasswordProtected = false,
+    gmailProvenance,
+  }: {
+    file: File;
+    sourceType: 'Upload' | 'Gmail';
+    memberId?: string;
+    dematAccountId?: string;
+    parseOutcome: DocumentParseOutcome;
+    isPasswordProtected?: boolean;
+    gmailProvenance?: GmailProvenancePayload;
+  }): Promise<{ documentId: string; archiveStatus: string; duplicate: boolean }> => {
+    const nowIso = new Date().toISOString();
+    const docStatus: FinancialDocument['status'] = parseOutcome.needsPassword
+      ? 'Needs Password'
+      : parseOutcome.extractionStatus === 'Failed'
+        ? 'Failed'
+        : parseOutcome.extractionStatus === 'Partially extracted'
+          ? 'Partially extracted'
+          : parseOutcome.rows.length === 0 ||
+              parseOutcome.rows.some((r) => r.validationErrors.length > 0)
+            ? 'Needs review'
+            : 'Ready to import';
+
+    const docConfidence: FinancialDocument['confidence'] =
+      !parseOutcome.ok || parseOutcome.rows.length === 0
+        ? 'Incomplete'
+        : parseOutcome.warnings.length > 0 ||
+            parseOutcome.rows.some((r) => r.validationErrors.length > 0 || r.confidence !== 'Extracted')
+          ? 'Estimated'
+          : 'Verified';
+
+    if (mode === 'demo') {
+      const existing = demoDataset.documents.find((d) => d.fileHash === parseOutcome.fileHash);
+      if (existing) {
+        return {
+          documentId: existing.id,
+          archiveStatus: existing.archiveStatus ?? 'Archived',
+          duplicate: true,
+        };
+      }
+      const docId = makeId('doc');
+      const runRecord: ExtractionRun | undefined = parseOutcome.extractionRunSummary
+        ? {
+            ...parseOutcome.extractionRunSummary,
+            id: makeId('run'),
+            documentId: docId,
+          }
+        : undefined;
+
+      const normalisedRecs = parseOutcome.rows.map((r) =>
+        toNormalisedExtractionRecord(docId, r, {
+          id: `${docId}::${r.id}`,
+          extractionRunId: runRecord?.id,
+        }),
+      );
+
+      const demoDoc: FinancialDocument = {
+        id: docId,
+        title: file.name.replace(/\.[^/.]+$/, ''),
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        sizeBytes: file.size,
+        sourceType,
+        templateType: parseOutcome.templateDetected,
+        documentCategory: parseOutcome.documentCategory ?? parseOutcome.templateDetected,
+        memberId: memberId || undefined,
+        dematAccountId: dematAccountId || undefined,
+        uploadedAt: nowIso,
+        acquiredAt: nowIso,
+        emailReceivedAt: gmailProvenance?.receivedAt,
+        senderOrIssuer: gmailProvenance?.sender,
+        forwardedFrom: gmailProvenance?.forwardedFrom,
+        subject: gmailProvenance?.subject,
+        gmailMessageId: gmailProvenance?.messageId,
+        gmailThreadId: gmailProvenance?.threadId,
+        gmailAttachmentId: gmailProvenance?.attachmentId,
+        gmailLabels: gmailProvenance?.labels,
+        statementPeriodStart: parseOutcome.statementPeriodStart ?? undefined,
+        statementPeriodEnd: parseOutcome.statementPeriodEnd ?? undefined,
+        asOfDate: parseOutcome.asOfDate ?? undefined,
+        fileHash: parseOutcome.fileHash,
+        isPasswordProtected,
+        archiveStatus: 'Archived',
+        archivedAt: nowIso,
+        driveFileId: `demo-drive-${docId}`,
+        extractionStatus: parseOutcome.extractionStatus,
+        extractionMethod: parseOutcome.extractionMethod,
+        pageCount: parseOutcome.pageCount,
+        pagesProcessed: parseOutcome.pagesProcessed,
+        ocrUsed: Boolean(parseOutcome.ocrUsed),
+        status: docStatus,
+        confidence: docConfidence,
+        extractedRowsCount: parseOutcome.rows.length,
+        matchedRowsCount: 0,
+        errorMessage: parseOutcome.errorMessage,
+        warnings: parseOutcome.warnings,
+        rawPreviewRows: parseOutcome.rawPreviewRows,
+        extractionRuns: runRecord ? [runRecord] : [],
+        normalisedRecords: normalisedRecs,
+      };
+
+      await commitDatasetChange((prev) => ({
+        ...prev,
+        documents: [demoDoc, ...prev.documents],
+        auditEvents: [
+          {
+            id: makeId('aud'),
+            timestamp: nowIso,
+            actor: 'Demo Archive Simulation',
+            category: 'Archive',
+            summary: `Retained original metadata for ${file.name}`,
+            detail: `Demo SHA-256 ${parseOutcome.fileHash.slice(0, 12)} · ${parseOutcome.extractionStatus}`,
+            entityId: docId,
+          },
+          ...prev.auditEvents,
+        ],
+      }));
+      return { documentId: docId, archiveStatus: 'Archived', duplicate: false };
+    }
+
+    const googleToken = await ensureGoogleToken(true).catch(() => getCachedGoogleAccessToken());
+    const base64Bytes = await fileToBase64(file);
+
+    const headers: Record<string, string> = {};
+    if (googleToken) {
+      headers['x-google-access-token'] = googleToken;
+    }
+
+    const pendingDocId = makeId('doc');
+    const normalisedRecords = parseOutcome.rows.map((r) =>
+      toNormalisedExtractionRecord(pendingDocId, r),
+    );
+
+    const res = await authFetch('/api/documents/acquire', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: pendingDocId,
+        title: file.name.replace(/\.[^/.]+$/, ''),
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        sourceType,
+        base64Bytes,
+        templateType: parseOutcome.templateDetected,
+        documentCategory: parseOutcome.documentCategory ?? parseOutcome.templateDetected,
+        memberId: memberId || undefined,
+        dematAccountId: dematAccountId || undefined,
+        isPasswordProtected,
+        statementPeriodStart: parseOutcome.statementPeriodStart ?? undefined,
+        statementPeriodEnd: parseOutcome.statementPeriodEnd ?? undefined,
+        asOfDate: parseOutcome.asOfDate ?? undefined,
+        extractionMethod: parseOutcome.extractionMethod,
+        extractionStatus: parseOutcome.extractionStatus,
+        pageCount: parseOutcome.pageCount,
+        pagesProcessed: parseOutcome.pagesProcessed,
+        ocrUsed: Boolean(parseOutcome.ocrUsed),
+        status: docStatus,
+        confidence: docConfidence,
+        extractedRowsCount: parseOutcome.rows.length,
+        matchedRowsCount: 0,
+        errorMessage: parseOutcome.errorMessage,
+        warnings: parseOutcome.warnings,
+        rawPreviewRows: parseOutcome.rawPreviewRows,
+        gmailProvenance,
+        extractionRun: parseOutcome.extractionRunSummary,
+        normalisedRecords: normalisedRecords.map(({ extractionRunId: _e, documentId: _d, ...rest }) => rest),
+      }),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Failed to acquire and archive document');
+    }
+    const result = (await res.json()) as {
+      documentId: string;
+      archiveStatus: string;
+      duplicate: boolean;
+      archiveError?: string;
+    };
+    await queryClient.invalidateQueries({ queryKey: ['private-workspace', firebaseUser?.uid] });
+    if (result.archiveStatus === 'Archived') {
+      toast.success(`Archived ${file.name} to Google Drive with SHA-256 verification`);
+    } else if (result.duplicate) {
+      toast.warning('Exact file already retained in archive (SHA-256 match).');
+    } else {
+      toast.warning(
+        result.archiveError || 'Metadata saved in PostgreSQL; click Retry Archive to upload binary to Google Drive.',
+      );
+    }
+    return result;
+  };
+
+  const retryDriveArchive = async (docId: string, file?: File): Promise<{ archiveStatus: string }> => {
+    if (mode === 'demo') {
+      toast.info('Google Drive retry applies to authenticated Google Workspace sessions.');
+      return { archiveStatus: 'Archived' };
+    }
+    const token = await ensureGoogleToken(true);
+    if (!token) {
+      throw new Error('Google Drive authorization is required. Please sign in with Google.');
+    }
+    const base64Bytes = file ? await fileToBase64(file) : undefined;
+    const res = await authFetch(`/api/documents/${encodeURIComponent(docId)}/retry-archive`, {
+      method: 'POST',
+      headers: { 'x-google-access-token': token },
+      body: JSON.stringify(base64Bytes ? { base64Bytes } : {}),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Drive archive retry failed');
+    }
+    const data = (await res.json()) as { archiveStatus: string };
+    await queryClient.invalidateQueries({ queryKey: ['private-workspace', firebaseUser?.uid] });
+    toast.success('Original file archived to Google Drive cleanly');
+    return data;
+  };
+
+  const downloadOriginalDocument = async (doc: FinancialDocument): Promise<void> => {
+    if (mode === 'demo') {
+      toast.info(
+        'Public Demo mode does not store Drive binaries. Sign in with Google to verify & download Drive originals.',
+      );
+      return;
+    }
+    const token = await ensureGoogleToken(true);
+    if (!token) {
+      throw new Error('Google authorization required to retrieve original from Drive.');
+    }
+    const res = await authFetch(`/api/documents/${encodeURIComponent(doc.id)}/content`, {
+      headers: { 'x-google-access-token': token },
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Unable to retrieve verified original from Google Drive');
+    }
+    const verifiedHeader = res.headers.get('X-Sha256-Verified');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = doc.fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success(
+      verifiedHeader
+        ? `Downloaded ${doc.fileName} (SHA-256 ${verifiedHeader.slice(0, 12)} verified)`
+        : `Downloaded ${doc.fileName}`,
+    );
+  };
+
+  const reextractFromDriveOriginal = async (
+    doc: FinancialDocument,
+    password?: string,
+  ): Promise<DocumentParseOutcome> => {
+    if (mode === 'demo') {
+      throw new Error('Re-extraction from Drive binary is available in authenticated Cloud SQL + Drive mode.');
+    }
+    const token = await ensureGoogleToken(true);
+    if (!token) {
+      throw new Error('Google authorization required to retrieve original from Drive.');
+    }
+    const res = await authFetch(`/api/documents/${encodeURIComponent(doc.id)}/content`, {
+      headers: { 'x-google-access-token': token },
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Unable to fetch Drive original for re-extraction');
+    }
+    const blob = await res.blob();
+    const file = new File([blob], doc.fileName, {
+      type: doc.mimeType || blob.type || 'application/octet-stream',
+    });
+
+    const outcome = await parseFinancialDocument(
+      file,
+      dataset.transactions,
+      dataset.securities,
+      password,
+      {
+        memberId: doc.memberId,
+        dematAccountId: doc.dematAccountId,
+        existingSnapshots: dataset.holdingSnapshots ?? [],
+        existingCashMovements: dataset.cashMovements ?? [],
+      },
+    );
+
+    const nextStatus: FinancialDocument['status'] = outcome.needsPassword
+      ? 'Needs Password'
+      : outcome.extractionStatus === 'Failed'
+        ? 'Failed'
+        : outcome.extractionStatus === 'Partially extracted'
+          ? 'Partially extracted'
+          : outcome.rows.length === 0 || outcome.rows.some((r) => r.validationErrors.length > 0)
+            ? 'Needs review'
+            : 'Ready to import';
+
+    const nextConfidence: FinancialDocument['confidence'] =
+      !outcome.ok || outcome.rows.length === 0
+        ? 'Incomplete'
+        : outcome.warnings.length > 0 ||
+            outcome.rows.some((r) => r.validationErrors.length > 0 || r.confidence !== 'Extracted')
+          ? 'Estimated'
+          : 'Verified';
+
+    if (outcome.extractionRunSummary) {
+      const normalisedRecords = outcome.rows.map((r) => toNormalisedExtractionRecord(doc.id, r));
+      const runRes = await authFetch(`/api/documents/${encodeURIComponent(doc.id)}/extraction-runs`, {
+        method: 'POST',
+        body: JSON.stringify({
+          run: outcome.extractionRunSummary,
+          docPatch: {
+            templateType: outcome.templateDetected,
+            documentCategory: outcome.documentCategory,
+            asOfDate: outcome.asOfDate ?? null,
+            statementPeriodStart: outcome.statementPeriodStart ?? null,
+            statementPeriodEnd: outcome.statementPeriodEnd ?? null,
+            extractionMethod: outcome.extractionMethod,
+            extractionStatus: outcome.extractionStatus,
+            pageCount: outcome.pageCount ?? null,
+            pagesProcessed: outcome.pagesProcessed ?? null,
+            ocrUsed: Boolean(outcome.ocrUsed),
+            isPasswordProtected: Boolean(doc.isPasswordProtected || password || outcome.needsPassword),
+            extractedRowsCount: outcome.rows.length,
+            warnings: outcome.warnings,
+            errorMessage: outcome.errorMessage ?? null,
+            rawPreviewRows: outcome.rawPreviewRows,
+            status: nextStatus,
+            confidence: nextConfidence,
+          },
+          normalisedRecords: normalisedRecords.map(
+            ({ extractionRunId: _e, documentId: _d, ...rest }) => rest,
+          ),
+        }),
+      });
+      if (!runRes.ok) {
+        const errBody = (await runRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Failed to record extraction run');
+      }
+      await queryClient.invalidateQueries({ queryKey: ['private-workspace', firebaseUser?.uid] });
+    }
+    return outcome;
+  };
+
   const commitImportedDocument = async ({
     doc,
     rows,
     memberId,
     dematAccountId,
+    file,
+    existingDocumentId,
+    gmailProvenance,
+    extractionRun,
   }: {
     doc: Omit<FinancialDocument, 'id'>;
     rows: ParsedCandidateRow[];
     memberId: string;
     dematAccountId: string;
+    file?: File;
+    existingDocumentId?: string;
+    gmailProvenance?: GmailProvenancePayload;
+    extractionRun?: Omit<ExtractionRun, 'id' | 'documentId'>;
   }) => {
-    const docId = `doc-${Date.now()}`;
-    const newRows = rows.filter((r) => !r.isDuplicate);
+    let targetDocId =
+      existingDocumentId ||
+      dataset.documents.find((d) => d.fileHash === doc.fileHash)?.id ||
+      makeId('doc');
 
-    await commitDatasetChange((prev) => {
+    // In authenticated mode, ensure original file is acquired & Drive-archived first if not yet saved
+    if (
+      mode === 'authenticated' &&
+      !dataset.documents.some((d) => d.id === targetDocId || d.fileHash === doc.fileHash) &&
+      file
+    ) {
+      const token = await ensureGoogleToken(false);
+      const base64Bytes = await fileToBase64(file);
+      const headers: Record<string, string> = {};
+      if (token) headers['x-google-access-token'] = token;
+
+      const acqNormalised = rows.map((r) => toNormalisedExtractionRecord(targetDocId, r));
+      const acqRes = await authFetch('/api/documents/acquire', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          id: targetDocId,
+          title: doc.title,
+          fileName: doc.fileName,
+          mimeType: doc.mimeType,
+          sourceType: doc.sourceType,
+          base64Bytes,
+          templateType: doc.templateType,
+          documentCategory: doc.documentCategory ?? doc.templateType,
+          memberId,
+          dematAccountId,
+          isPasswordProtected: doc.isPasswordProtected,
+          statementPeriodStart: doc.statementPeriodStart,
+          statementPeriodEnd: doc.statementPeriodEnd,
+          asOfDate: doc.asOfDate,
+          extractionMethod: doc.extractionMethod,
+          extractionStatus: doc.extractionStatus ?? 'Extracted',
+          pageCount: doc.pageCount,
+          pagesProcessed: doc.pagesProcessed,
+          ocrUsed: Boolean(doc.ocrUsed),
+          status: doc.status,
+          confidence: doc.confidence,
+          extractedRowsCount: doc.extractedRowsCount,
+          matchedRowsCount: 0,
+          warnings: doc.warnings,
+          rawPreviewRows: doc.rawPreviewRows,
+          gmailProvenance,
+          extractionRun,
+          normalisedRecords: acqNormalised.map(
+            ({ extractionRunId: _e, documentId: _d, ...rest }) => rest,
+          ),
+        }),
+      });
+      if (!acqRes.ok) {
+        const errBody = (await acqRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Failed to acquire document prior to transaction commit');
+      }
+      const acqJson = (await acqRes.json()) as { documentId: string };
+      targetDocId = acqJson.documentId;
+      await queryClient.invalidateQueries({ queryKey: ['private-workspace', firebaseUser?.uid] });
+    }
+
+    const docId = targetDocId;
+    const IMPORTABLE_TYPES: Set<string> = new Set([
+      'BUY',
+      'SELL',
+      'OPENING_BALANCE',
+      'TRANSFER_IN',
+      'TRANSFER_OUT',
+      'DIVIDEND',
+    ]);
+
+    const selectedRows = rows.filter(
+      (r) => !r.isDuplicate && r.reviewDecision !== 'skipped' && r.validationErrors.length === 0,
+    );
+
+    const latestWorkspace =
+      mode === 'authenticated'
+        ? (queryClient.getQueryData<WorkspaceDataset>(['private-workspace', firebaseUser?.uid]) ?? dataset)
+        : demoDataset;
+
+    const commitUpdater = (prev: WorkspaceDataset): WorkspaceDataset => {
+      const existingByIdOrHash = prev.documents.find(
+        (d) => d.id === docId || d.fileHash === doc.fileHash,
+      );
+      if (existingByIdOrHash && existingByIdOrHash.matchedRowsCount > 0 && !existingDocumentId) {
+        throw new Error('This exact file (matching SHA-256 digest) has already been imported.');
+      }
+      const effectiveDocId = existingByIdOrHash?.id ?? docId;
+
+      const secByIsin = new Map(prev.securities.map((s) => [s.isin.toUpperCase(), s]));
       const secBySymbol = new Map(prev.securities.map((s) => [s.symbol.toUpperCase(), s]));
       const nextSecurities = [...prev.securities];
       const newTxs: Transaction[] = [];
+      const newSnapshots: HoldingSnapshot[] = [];
+      const newCashMovements: CashMovement[] = [];
+      const newCorpActions: CorporateAction[] = [];
+      const unresolvedIssues: ReconciliationIssue[] = [];
+      const importedEntityByRowId = new Map<string, string>();
 
-      newRows.forEach((r, idx) => {
-        let sec = secBySymbol.get(r.symbol.toUpperCase());
+      const resolveSecurityOrFlag = (r: ParsedCandidateRow) => {
+        const cleanIsin = r.isin ? r.isin.toUpperCase() : '';
+        const cleanSymbol = r.symbol.toUpperCase().trim();
+        let sec = (cleanIsin && secByIsin.get(cleanIsin)) || secBySymbol.get(cleanSymbol);
         if (!sec) {
+          if (!isValidIsin(cleanIsin)) {
+            unresolvedIssues.push({
+              id: makeId('iss'),
+              issueType: 'UNRESOLVED_SECURITY',
+              severity: 'High',
+              title: `Unresolved security "${cleanSymbol || 'Unknown'}" skipped on import`,
+              whatDiffers: `Row at ${formatSourceLocationLabel(r.sourceLocation)} lacks a valid 12-character ISIN and is not in the security master.`,
+              whyItMatters: 'Synthetic ISINs are never generated; identify the valid INE ISIN before importing.',
+              memberId,
+              dematAccountId,
+              documentId: effectiveDocId,
+              status: 'Open',
+              resolutionAction: 'Map security to a verified NSE/BSE ISIN and re-import.',
+              createdAt: getTodayIso(),
+            });
+            return null;
+          }
           sec = {
-            isin: r.isin || `INE000${r.symbol.slice(0, 4)}01`,
-            symbol: r.symbol.toUpperCase(),
-            name: `${r.symbol.toUpperCase()} Ltd`,
-            sector: 'Financial Services',
-            industry: 'Listed Equity',
-            marketCap: 'Mid Cap',
-            currentPrice: r.pricePerShare || 1000,
-            previousClose: r.pricePerShare || 1000,
-            priceDate: r.tradeDate,
-            priceConfidence: 'Estimated',
+            isin: cleanIsin,
+            symbol: cleanSymbol || cleanIsin,
+            name: r.rawSecurityName || cleanSymbol || cleanIsin,
+            sector: null,
+            industry: null,
+            marketCap: null,
+            currentPrice: null,
+            previousClose: null,
+            priceDate: null,
+            priceConfidence: 'Unavailable',
+            resolutionStatus: 'Unresolved',
+            metadataSource: `Imported from ${doc.fileName}`,
           };
-          secBySymbol.set(sec.symbol, sec);
+          secByIsin.set(sec.isin, sec);
+          if (cleanSymbol) secBySymbol.set(cleanSymbol, sec);
           nextSecurities.push(sec);
         }
+        return sec;
+      };
 
-        const gross = r.quantity * r.pricePerShare;
-        const charges = r.brokerage + r.stt + r.stampDuty + r.exchangeCharges + r.gst;
-        const net = r.type === 'SELL' || r.type === 'DIVIDEND' ? gross - charges : -(gross + charges);
+      selectedRows.forEach((r) => {
+        if (r.recordKind === 'HOLDING_SNAPSHOT') {
+          if (r.quantity === null || r.quantity < 0) return;
+          const asOfDate = r.asOfDate ?? r.tradeDate;
+          if (!asOfDate) return;
+          const sec = resolveSecurityOrFlag(r);
+          const snapId = makeId('snap');
+          newSnapshots.push({
+            id: snapId,
+            documentId: effectiveDocId,
+            memberId,
+            dematAccountId,
+            asOfDate,
+            isin: sec?.isin ?? (r.isin && isValidIsin(r.isin) ? r.isin.toUpperCase() : null),
+            rawSymbol: sec?.symbol ?? r.symbol,
+            rawSecurityName: r.rawSecurityName,
+            quantity: r.quantity,
+            avgCostPerShare: r.avgCostPerShare ?? null,
+            totalCost: r.totalCost ?? null,
+            ltp: r.ltp ?? null,
+            marketValue: r.marketValue ?? null,
+            unrealizedPnl: r.unrealizedPnl ?? null,
+            verificationStatus: r.confidence === 'Extracted' ? 'Verified' : 'Unverified',
+          });
+          importedEntityByRowId.set(r.id, snapId);
+          return;
+        }
 
+        if (r.recordKind === 'CASH_MOVEMENT') {
+          const moveDate = r.movementDate ?? r.tradeDate;
+          const amt = r.netAmount ?? r.grossAmount;
+          if (!moveDate || amt === null) return;
+          const cmId = makeId('cash');
+          newCashMovements.push({
+            id: cmId,
+            documentId: effectiveDocId,
+            memberId,
+            dematAccountId,
+            movementDate: moveDate,
+            movementType: r.movementType ?? (amt >= 0 ? 'LEDGER_CREDIT' : 'LEDGER_DEBIT'),
+            amount: amt,
+            balanceAfter: r.balanceAfter ?? null,
+            referenceNo: r.referenceNo ?? undefined,
+            narration: r.narration ?? r.rawSecurityName ?? 'Broker ledger entry',
+            verificationStatus: r.confidence === 'Extracted' ? 'Verified' : 'Unverified',
+          });
+          importedEntityByRowId.set(r.id, cmId);
+          return;
+        }
+
+        if (r.recordKind === 'CORPORATE_ACTION') {
+          const exDate = r.exDate ?? r.tradeDate;
+          if (!r.actionType || !exDate) return;
+          if (r.actionType !== 'ISIN_CHANGE' && (!r.ratioNumerator || !r.ratioDenominator)) return;
+          const sec = resolveSecurityOrFlag(r);
+          if (!sec) return;
+          const caId = makeId('ca');
+          newCorpActions.push({
+            id: caId,
+            isin: sec.isin,
+            symbol: sec.symbol,
+            actionType: r.actionType,
+            exDate,
+            recordDate: r.recordDate ?? exDate,
+            ratioNumerator: r.ratioNumerator ?? 1,
+            ratioDenominator: r.ratioDenominator ?? 1,
+            cashComponent: r.cashComponent ?? null,
+            targetIsin: r.targetIsin ?? undefined,
+            sourceDocumentId: effectiveDocId,
+            notes: r.narration || `Imported from ${doc.fileName}`,
+            verified:
+              r.confidence === 'Extracted' ||
+              r.reviewDecision === 'approved' ||
+              r.reviewDecision === 'corrected',
+          });
+          importedEntityByRowId.set(r.id, caId);
+          return;
+        }
+
+        // Default: TRADE or DIVIDEND -> transactions table
+        if (
+          (r.recordKind !== 'TRADE' && r.recordKind !== 'DIVIDEND') ||
+          !IMPORTABLE_TYPES.has(r.type) ||
+          r.tradeDate === null ||
+          r.quantity === null ||
+          r.pricePerShare === null
+        ) {
+          return;
+        }
+
+        const sec = resolveSecurityOrFlag(r);
+        if (!sec) return;
+
+        const qty = r.quantity;
+        const price = r.pricePerShare;
+        const txType = r.type as TransactionType;
+        const gross =
+          r.grossAmount !== null
+            ? r.grossAmount
+            : txType === 'DIVIDEND' && qty === 0
+              ? price
+              : roundMoney(qty * price);
+        const knownChargesSum =
+          (r.brokerage ?? 0) +
+          (r.stt ?? 0) +
+          (r.stampDuty ?? 0) +
+          (r.exchangeCharges ?? 0) +
+          (r.gst ?? 0) +
+          (r.sebiCharges ?? 0) +
+          (r.dpCharges ?? 0) +
+          (r.otherCharges ?? 0) +
+          (r.tds ?? 0);
+        const net =
+          r.netAmount !== null
+            ? r.netAmount
+            : txType === 'SELL' || txType === 'DIVIDEND'
+              ? roundMoney(gross - knownChargesSum)
+              : roundMoney(-(gross + knownChargesSum));
+
+        const allChargesMissing =
+          r.brokerage === null &&
+          r.stt === null &&
+          r.stampDuty === null &&
+          r.exchangeCharges === null &&
+          r.gst === null;
+
+        const txId = makeId('tx');
         newTxs.push({
-          id: `tx-imp-${Date.now()}-${idx}`,
+          id: txId,
           memberId,
           dematAccountId,
           isin: sec.isin,
-          type: r.type,
+          type: txType,
           tradeDate: r.tradeDate,
-          settlementDate: r.tradeDate,
-          movementDate: r.tradeDate,
-          quantity: r.quantity,
-          pricePerShare: r.pricePerShare,
+          settlementDate: r.settlementDate ?? null,
+          movementDate: r.movementDate ?? null,
+          executionTime: null,
+          orderId: r.orderId ?? null,
+          brokerTradeId: r.brokerTradeId ?? null,
+          settlementNo: r.settlementNo ?? null,
+          exchange: r.exchange ?? null,
+          segment: r.segment ?? null,
+          quantity: qty,
+          pricePerShare: price,
           grossAmount: gross,
           brokerage: r.brokerage,
           stt: r.stt,
           stampDuty: r.stampDuty,
           exchangeCharges: r.exchangeCharges,
           gst: r.gst,
+          sebiCharges: r.sebiCharges,
+          dpCharges: r.dpCharges,
+          otherCharges: r.otherCharges,
+          tds: r.tds,
           netAmount: net,
-          isUnknownCost: r.pricePerShare <= 0,
-          sourceDocumentId: docId,
-          verificationStatus: r.confidence === 'Verified' ? 'Verified' : 'Estimated',
+          isUnknownCost: price <= 0 && (txType === 'OPENING_BALANCE' || txType === 'TRANSFER_IN'),
+          sourceDocumentId: effectiveDocId,
+          sourceRecordId: formatSourceLocationLabel(r.sourceLocation),
+          verificationStatus:
+            r.confidence === 'Extracted' && !allChargesMissing
+              ? 'Verified'
+              : r.confidence === 'Extracted' || r.reviewDecision === 'approved' || r.reviewDecision === 'corrected'
+                ? 'Partially Verified'
+                : 'Unverified',
+        });
+        importedEntityByRowId.set(r.id, txId);
+      });
+
+      const totalCommitted =
+        newTxs.length + newSnapshots.length + newCashMovements.length + newCorpActions.length;
+
+      // Run Stage 4 Snapshot-vs-FIFO Reconciliation automatically when snapshots are imported
+      const postImportDataset: WorkspaceDataset = {
+        ...prev,
+        securities: nextSecurities,
+        transactions: [...prev.transactions, ...newTxs],
+        corporateActions: [...prev.corporateActions, ...newCorpActions],
+      };
+      const updatedFifo = runFifoTaxEngine(postImportDataset);
+      const snapshotReconcileIssues =
+        newSnapshots.length > 0
+          ? reconcileSnapshotsAgainstHoldings({
+              snapshots: newSnapshots,
+              holdings: updatedFifo.holdings,
+              existingIssues: [...unresolvedIssues, ...prev.reconciliationIssues],
+              memberId,
+              dematAccountId,
+              documentId: effectiveDocId,
+              idFactory: makeId,
+            })
+          : [];
+
+      const mergedNormalised: NormalisedExtractionRecord[] = rows.map((r) => {
+        const entityId = importedEntityByRowId.get(r.id) ?? null;
+        return toNormalisedExtractionRecord(effectiveDocId, r, {
+          id: `${effectiveDocId}::${r.id}`,
+          importedEntityId: entityId,
         });
       });
 
-      const savedDoc: FinancialDocument = {
+      const mergedDoc: FinancialDocument = {
+        ...(existingByIdOrHash ?? {}),
         ...doc,
-        id: docId,
+        id: effectiveDocId,
         memberId,
         dematAccountId,
+        driveFileId: existingByIdOrHash?.driveFileId ?? doc.driveFileId,
+        driveFolderId: existingByIdOrHash?.driveFolderId ?? doc.driveFolderId,
+        archiveStatus: existingByIdOrHash?.archiveStatus ?? doc.archiveStatus,
+        archivedAt: existingByIdOrHash?.archivedAt ?? doc.archivedAt,
+        archiveError: existingByIdOrHash?.archiveError ?? doc.archiveError,
+        matchedRowsCount: (existingByIdOrHash?.matchedRowsCount ?? 0) + totalCommitted,
+        importStatus:
+          totalCommitted > 0 && totalCommitted === rows.filter((r) => !r.isDuplicate).length
+            ? 'Imported'
+            : totalCommitted > 0
+              ? 'Partially imported'
+              : 'Not Imported',
+        reconciliationStatus:
+          snapshotReconcileIssues.length > 0 || unresolvedIssues.length > 0
+            ? 'Exceptions Flagged'
+            : 'Checked',
+        status:
+          totalCommitted === rows.filter((r) => !r.isDuplicate).length && rows.length > 0
+            ? 'Imported'
+            : totalCommitted > 0
+              ? 'Partially imported'
+              : 'Needs review',
+        confidence:
+          totalCommitted === 0
+            ? 'Incomplete'
+            : newTxs.length > 0 && newTxs.every((t) => t.verificationStatus === 'Verified')
+              ? 'Verified'
+              : 'Estimated',
+        normalisedRecords: mergedNormalised,
       };
+
+      const nextDocs = existingByIdOrHash
+        ? prev.documents.map((d) => (d.id === existingByIdOrHash.id ? mergedDoc : d))
+        : [mergedDoc, ...prev.documents];
 
       return {
         ...prev,
         securities: nextSecurities,
-        documents: [savedDoc, ...prev.documents],
+        documents: nextDocs,
         transactions: [...prev.transactions, ...newTxs],
-        onboardingCompletedSteps: Array.from(new Set([...prev.onboardingCompletedSteps, 4, 5, 6])),
+        holdingSnapshots: [...(prev.holdingSnapshots ?? []), ...newSnapshots],
+        cashMovements: [...(prev.cashMovements ?? []), ...newCashMovements],
+        corporateActions: [...prev.corporateActions, ...newCorpActions],
+        reconciliationIssues: [
+          ...snapshotReconcileIssues,
+          ...unresolvedIssues,
+          ...prev.reconciliationIssues,
+        ],
         auditEvents: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeId('aud'),
             timestamp: new Date().toISOString(),
             actor: 'Document Parser',
             category: 'Import',
-            summary: `Ingested ${doc.fileName} (${newTxs.length} new rows)`,
-            detail: `${rows.length - newTxs.length} duplicate rows skipped via SHA-256 & signature matching.`,
-            entityId: docId,
+            summary: `Ingested ${doc.fileName} (${totalCommitted} record(s))`,
+            detail: `Trades/Div: ${newTxs.length}, Snapshots: ${newSnapshots.length}, Cash: ${newCashMovements.length}, CorpActions: ${newCorpActions.length}. ${snapshotReconcileIssues.length} reconciliation check(s) raised.`,
+            entityId: effectiveDocId,
           },
           ...prev.auditEvents,
         ],
       };
-    });
+    };
 
-    notifyMaterial('Statement Processed', `${doc.fileName}: ${newRows.length} transactions imported.`);
-    toast.success(`Imported ${newRows.length} transactions from ${doc.fileName}`);
+    if (mode === 'demo') {
+      setDemoDataset(commitUpdater);
+    } else {
+      const next = commitUpdater(latestWorkspace);
+      await savePrivateMutation.mutateAsync(next);
+    }
+
+    notifyMaterial(
+      'Statement Processed',
+      `${doc.fileName}: ${selectedRows.length} validated record(s) processed.`,
+    );
+    toast.success(`Processed ${doc.fileName} (${selectedRows.length} record(s))`);
   };
 
   const resolveReconciliationIssue = async ({
@@ -571,29 +1361,33 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         extraQty &&
         extraQty > 0
       ) {
-        const unitPrice = costPerShare && costPerShare > 0 ? costPerShare : 2560;
-        const gross = extraQty * unitPrice;
+        if (!acquisitionDate) {
+          throw new Error('Acquisition/transfer date is required to resolve a quantity mismatch.');
+        }
+        const hasKnownCost = typeof costPerShare === 'number' && costPerShare > 0;
+        const unitPrice = hasKnownCost ? costPerShare : 0;
+        const gross = roundMoney(extraQty * unitPrice);
         nextTxs.push({
-          id: `tx-rec-${Date.now()}`,
+          id: makeId('tx'),
           memberId: issue.memberId,
           dematAccountId: issue.dematAccountId,
           isin: issue.isin,
           type: 'TRANSFER_IN',
-          tradeDate: acquisitionDate || '2024-11-18',
-          settlementDate: acquisitionDate || '2024-11-18',
-          movementDate: acquisitionDate || '2024-11-18',
+          tradeDate: acquisitionDate,
+          settlementDate: null,
+          movementDate: acquisitionDate,
           quantity: extraQty,
           pricePerShare: unitPrice,
           grossAmount: gross,
-          brokerage: 0,
-          stt: 0,
-          stampDuty: 0,
-          exchangeCharges: 0,
-          gst: 0,
+          brokerage: null,
+          stt: null,
+          stampDuty: null,
+          exchangeCharges: null,
+          gst: null,
           netAmount: -gross,
-          isUnknownCost: false,
+          isUnknownCost: !hasKnownCost,
           sourceDocumentId: issue.documentId,
-          verificationStatus: 'Verified',
+          verificationStatus: hasKnownCost ? 'Verified' : 'Unverified',
           notes: `Reconciled quantity delta: ${resolutionNote}`,
         });
       }
@@ -605,7 +1399,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 ...s,
                 previousClose: s.currentPrice,
                 currentPrice: newPrice,
-                priceDate: new Date().toISOString().slice(0, 10),
+                priceDate: getTodayIso(),
                 priceConfidence: 'Verified',
               }
             : s,
@@ -631,7 +1425,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         onboardingCompletedSteps: Array.from(new Set([...prev.onboardingCompletedSteps, 7, 8])),
         auditEvents: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeId('aud'),
             timestamp: new Date().toISOString(),
             actor: mode === 'demo' ? 'Demo Reviewer' : firebaseUser?.email ?? 'Owner',
             category: 'Reconciliation',
@@ -686,7 +1480,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ),
       auditEvents: [
         {
-          id: `aud-${Date.now()}`,
+          id: makeId('aud'),
           timestamp: new Date().toISOString(),
           actor: 'PDF Decryption Engine',
           category: 'Import',
@@ -701,33 +1495,55 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return true;
   };
 
-  const runGmailDiscovery = async (): Promise<{ discovered: number; message: string }> => {
+  const runGmailDiscovery = async (options?: {
+    q?: string;
+    pageToken?: string;
+    append?: boolean;
+    afterIsoDate?: string;
+  }): Promise<{ discovered: number; nextPageToken?: string; message: string }> => {
+    const queryText = options?.q !== undefined ? options.q : gmailQuery;
+    if (options?.q !== undefined) {
+      setGmailQuery(options.q);
+    }
+
     if (mode === 'demo') {
       const simulatedAttachments: DiscoveredGmailAttachment[] = [
         {
           messageId: 'demo-msg-zd-dec',
+          threadId: 'demo-th-zd-dec',
           subject: 'Zerodha Equity Contract Note — 15 Dec 2026',
           from: 'no-reply-contractnotes@zerodha.com',
-          date: '2026-12-15',
+          date: '2026-12-15T09:15:00.000Z',
+          labels: ['INBOX', 'Contract Notes'],
           attachmentId: 'demo-att-1',
           filename: 'Zerodha_ContractNote_Dec2026.csv',
           mimeType: 'text/csv',
           size: 4820,
+          alreadyImported: demoDataset.documents.some(
+            (d) => d.gmailMessageId === 'demo-msg-zd-dec' && d.gmailAttachmentId === 'demo-att-1',
+          ),
           isSimulated: true,
         },
         {
           messageId: 'demo-msg-cdsl-dec',
-          subject: 'CDSL Consolidated Account Statement — Dec 2026',
-          from: 'ecas@cdslstatement.com',
-          date: '2026-12-16',
+          threadId: 'demo-th-cdsl-dec',
+          subject: 'Fwd: CDSL Consolidated Account Statement — Dec 2026',
+          from: 'spouse.family@gmail.com',
+          forwardedFrom: 'ecas@cdslstatement.com',
+          date: '2026-12-16T11:30:00.000Z',
+          labels: ['INBOX', 'CDSL-CAS'],
           attachmentId: 'demo-att-2',
           filename: 'CDSL_CAS_Dec2026_Update.csv',
           mimeType: 'text/csv',
           size: 3640,
+          alreadyImported: demoDataset.documents.some(
+            (d) => d.gmailMessageId === 'demo-msg-cdsl-dec' && d.gmailAttachmentId === 'demo-att-2',
+          ),
           isSimulated: true,
         },
       ];
       setDiscoveredGmailAttachments(simulatedAttachments);
+      setGmailNextPageToken(undefined);
 
       await commitDatasetChange((prev) => ({
         ...prev,
@@ -738,7 +1554,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         })),
         auditEvents: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeId('aud'),
             timestamp: new Date().toISOString(),
             actor: 'Demo Mailbox Sync',
             category: 'Import',
@@ -754,7 +1570,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
 
-    const gmailToken = getCachedGmailAccessToken();
+    const gmailToken = await ensureGoogleToken(true);
     if (!gmailToken) {
       return {
         discovered: 0,
@@ -762,8 +1578,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
 
-    const res = await authFetch('/api/gmail/statements', {
-      headers: { 'x-gmail-access-token': gmailToken },
+    const params = new URLSearchParams();
+    if (queryText.trim()) params.set('q', queryText.trim());
+    if (options?.pageToken) params.set('pageToken', options.pageToken);
+    if (options?.afterIsoDate) params.set('after', options.afterIsoDate);
+
+    const qs = params.toString();
+    const res = await authFetch(`/api/gmail/statements${qs ? `?${qs}` : ''}`, {
+      headers: { 'x-google-access-token': gmailToken },
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -773,16 +1595,23 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const data = (await res.json()) as {
       messages: Array<{
         messageId: string;
+        threadId?: string;
         subject: string;
         from: string;
-        date: string;
+        forwardedFrom?: string;
+        receivedAt?: string;
+        date?: string;
+        labels?: string[];
         attachments: Array<{
           attachmentId: string;
           filename: string;
           mimeType: string;
           size: number;
+          alreadyImported?: boolean;
+          existingDocumentId?: string;
         }>;
       }>;
+      nextPageToken?: string;
     };
 
     const flattened: DiscoveredGmailAttachment[] = [];
@@ -790,17 +1619,28 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       for (const a of m.attachments) {
         flattened.push({
           messageId: m.messageId,
+          threadId: m.threadId,
           subject: m.subject,
           from: m.from,
-          date: m.date,
+          forwardedFrom: m.forwardedFrom,
+          date: m.receivedAt || m.date || '',
+          labels: m.labels,
           attachmentId: a.attachmentId,
           filename: a.filename,
           mimeType: a.mimeType,
           size: a.size,
+          alreadyImported: a.alreadyImported,
+          existingDocumentId: a.existingDocumentId,
         });
       }
     }
-    setDiscoveredGmailAttachments(flattened);
+
+    setDiscoveredGmailAttachments((prev) => {
+      if (!options?.append) return flattened;
+      const seen = new Set(prev.map((x) => `${x.messageId}::${x.attachmentId}`));
+      return [...prev, ...flattened.filter((x) => !seen.has(`${x.messageId}::${x.attachmentId}`))];
+    });
+    setGmailNextPageToken(data.nextPageToken);
 
     const count = flattened.length;
     await commitDatasetChange((prev) => {
@@ -811,7 +1651,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ? {
                   ...e,
                   lastSyncAt: new Date().toISOString(),
-                  discoveredCount: count,
+                  discoveredCount: options?.append ? e.discoveredCount + count : count,
                   status: 'Connected' as const,
                 }
               : e,
@@ -819,7 +1659,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         : [
             ...prev.emailSources,
             {
-              id: `email-${Date.now()}`,
+              id: makeId('email'),
               emailAddress: firebaseUser?.email ?? 'connected@gmail.com',
               provider: 'Gmail' as const,
               labels: ['INBOX', 'Contract Notes', 'CAS'],
@@ -834,12 +1674,12 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         emailSources: nextSources,
         auditEvents: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeId('aud'),
             timestamp: new Date().toISOString(),
             actor: 'Gmail Read-Only Sync',
             category: 'Import',
             summary: `Scanned Gmail and found ${count} statement attachments`,
-            detail: `Across ${data.messages.length} broker/depository emails.`,
+            detail: `Across ${data.messages.length} broker/depository emails${data.nextPageToken ? ' (more pages available)' : ''}.`,
           },
           ...prev.auditEvents,
         ],
@@ -848,6 +1688,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     return {
       discovered: count,
+      nextPageToken: data.nextPageToken,
       message: `Found ${count} attachment(s) across ${data.messages.length} broker/CAS emails.`,
     };
   };
@@ -868,7 +1709,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return new File([sampleCsv], att.filename, { type: 'text/csv' });
     }
 
-    const gmailToken = getCachedGmailAccessToken();
+    const gmailToken = await ensureGoogleToken(true);
     if (!gmailToken) {
       throw new Error('Missing Gmail access token. Please sign in with Google again.');
     }
@@ -880,7 +1721,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       mimeType: att.mimeType,
     });
     const res = await authFetch(`/api/gmail/attachment?${params.toString()}`, {
-      headers: { 'x-gmail-access-token': gmailToken },
+      headers: { 'x-google-access-token': gmailToken },
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -923,8 +1764,10 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         fifoResult.holdings,
         fifoResult.realizedEvents,
         selectedMemberId,
+        getTodayIso(),
+        { includeIllustrativeSeries: mode === 'demo' },
       ),
-    [dataset, fifoResult, selectedMemberId],
+    [dataset, fifoResult, selectedMemberId, mode],
   );
   const reconciliation = useMemo(
     () => buildReconciliationOverview(dataset, fifoResult.holdings, selectedMemberId),
@@ -977,10 +1820,16 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         addBankAccount,
         addTransaction,
         addCorporateAction,
+        acquireAndArchiveDocument,
+        retryDriveArchive,
+        downloadOriginalDocument,
+        reextractFromDriveOriginal,
         commitImportedDocument,
         resolveReconciliationIssue,
         unlockLockedDemoDocument,
         discoveredGmailAttachments,
+        gmailNextPageToken,
+        gmailQuery,
         runGmailDiscovery,
         fetchGmailAttachment,
         toggleOnboardingStep,

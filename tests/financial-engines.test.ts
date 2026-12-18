@@ -245,7 +245,14 @@ test('Reconciliation engine separates quantity match vs tax-cost completeness cl
   assert.equal(rec.openIssues.length, 4);
 });
 
-test('Deterministic CSV and multi-line CAS parsers extract rows and flag duplicates', async () => {
+import {
+  isValidIsin,
+  normalizeEventType,
+  parseSignedNumber,
+  parseStrictDate,
+} from '../src/domain/normalisers.ts';
+
+test('Deterministic CSV and multi-line CAS parsers extract rows and flag duplicates per demat', async () => {
   const seed = createDemoSeedDataset();
   const csvContent = [
     'symbol,isin,trade_date,trade_type,quantity,price,brokerage,stt',
@@ -254,12 +261,22 @@ test('Deterministic CSV and multi-line CAS parsers extract rows and flag duplica
   ].join('\n');
   const file = new File([csvContent], 'zerodha_tradebook.csv', { type: 'text/csv' });
 
-  const outcome = await parseFinancialDocument(file, seed.transactions, seed.securities);
+  const outcome = await parseFinancialDocument(file, seed.transactions, seed.securities, undefined, {
+    memberId: 'mem-ishwar',
+    dematAccountId: 'demat-ishwar-zd',
+  });
   assert.equal(outcome.ok, true);
   assert.equal(outcome.rows.length, 2);
-  assert.equal(outcome.rows[0].isDuplicate, true); // Matches existing tx-2
+  assert.equal(outcome.rows[0].isDuplicate, true); // Matches existing tx-2 in mem-ishwar/demat-ishwar-zd
   assert.equal(outcome.rows[1].isDuplicate, false);
   assert.ok(outcome.fileHash.length >= 16);
+
+  // Different demat account must NOT collide with demat-ishwar-zd's existing transactions
+  const crossDemat = await parseFinancialDocument(file, seed.transactions, seed.securities, undefined, {
+    memberId: 'mem-meera',
+    dematAccountId: 'demat-meera-hdfc',
+  });
+  assert.equal(crossDemat.rows[0].isDuplicate, false);
 
   const casText = [
     'CDSL Consolidated Account Statement',
@@ -272,3 +289,99 @@ test('Deterministic CSV and multi-line CAS parsers extract rows and flag duplica
   assert.equal(casParsed.rows[0].symbol, 'INFY');
   assert.equal(casParsed.rows[0].quantity, 25);
 });
+
+test('Stage 1 normalisers: never invent dates, reject invalid calendar dates, flag ambiguous slash dates, preserve negative/DR/CR signs', () => {
+  // Missing / blank dates -> null
+  assert.equal(parseStrictDate('').isoDate, null);
+  assert.equal(parseStrictDate('N/A').isoDate, null);
+  // Invalid calendar date (Feb 30) -> null
+  assert.equal(parseStrictDate('30-02-2026').isoDate, null);
+  // Unambiguous DD-MMM-YYYY -> ISO
+  assert.equal(parseStrictDate('15-May-2026').isoDate, '2026-05-15');
+  // Unambiguous DD/MM/YYYY (>12 day) -> ISO
+  assert.equal(parseStrictDate('25/05/2026').isoDate, '2026-05-25');
+  // Ambiguous 04/05/2026 without format hint -> null + ambiguous flag
+  const ambig = parseStrictDate('04/05/2026');
+  assert.equal(ambig.isoDate, null);
+  assert.equal(ambig.ambiguous, true);
+  // With Indian DD/MM preference -> 2026-05-04
+  assert.equal(parseStrictDate('04/05/2026', { preferDayFirst: true }).isoDate, '2026-05-04');
+
+  // Signed monetary parsing
+  assert.equal(parseSignedNumber('-50.25').value, -50.25);
+  assert.equal(parseSignedNumber('(1,234.50)').value, -1234.5);
+  assert.equal(parseSignedNumber('5,000.00 DR').value, -5000);
+  assert.equal(parseSignedNumber('5,000.00 CR').value, 5000);
+  assert.equal(parseSignedNumber('N/A').value, null);
+  assert.equal(parseSignedNumber('-').value, null);
+  assert.equal(parseSignedNumber('').value, null);
+
+  // Event classification never defaults unknown types to BUY
+  assert.equal(normalizeEventType('BONUS_ALLOTMENT').eventType, 'CORPORATE_ACTION_HINT');
+  assert.equal(normalizeEventType('PAYIN').eventType, 'CASH_MOVEMENT_HINT');
+  assert.equal(normalizeEventType('GIBBERISH_EVENT').eventType, 'UNCLASSIFIED');
+  assert.equal(normalizeEventType('').eventType, 'UNCLASSIFIED');
+
+  // Reject synthetic placeholder ISINs
+  assert.equal(isValidIsin('INE467B01029'), true);
+  assert.equal(isValidIsin('INE000TCS01'), false);
+  assert.equal(isValidIsin('INE000000001'), false);
+});
+
+test('Stage 1 CSV parser: preserves null missing charges, does not invent missing date or default unknown type to BUY', async () => {
+  const seed = createDemoSeedDataset();
+  const dirtyCsv = [
+    'symbol,isin,trade_date,trade_type,quantity,price',
+    'INFY,INE009A01021,,MYSTERY_TYPE,10,1945',
+    'TCS,INE467B01029,2026-12-16,BUY,10,4100',
+  ].join('\n');
+  const file = new File([dirtyCsv], 'dirty.csv', { type: 'text/csv' });
+  const outcome = await parseFinancialDocument(file, [], seed.securities);
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.rows.length, 2);
+
+  const row0 = outcome.rows[0];
+  assert.equal(row0.tradeDate, null);
+  assert.equal(row0.type, 'UNCLASSIFIED');
+  assert.notEqual(row0.confidence, 'Extracted');
+  assert.ok(row0.validationErrors.length >= 2);
+  assert.equal(row0.brokerage, null);
+  assert.equal(row0.stt, null);
+
+  const row1 = outcome.rows[1];
+  assert.equal(row1.tradeDate, '2026-12-16');
+  assert.equal(row1.type, 'BUY');
+  assert.equal(row1.brokerage, null);
+  assert.equal(row1.stt, null);
+  assert.equal(row1.stampDuty, null);
+});
+
+test('Stage 1 analytics: authenticated mode suppresses illustrative performanceSeries and fake TWR', () => {
+  const seed = createDemoSeedDataset();
+  const fifo = runFifoTaxEngine(seed);
+  const authAnalytics = computePortfolioAnalytics(
+    seed,
+    fifo.holdings,
+    fifo.realizedEvents,
+    'ALL',
+    '2026-12-18',
+    { includeIllustrativeSeries: false },
+  );
+  assert.equal(authAnalytics.kpis.isHistoricalSeriesIllustrative, false);
+  assert.equal(authAnalytics.performanceSeries.length, 0);
+  assert.equal(authAnalytics.movementBridge.length, 0);
+  assert.equal(authAnalytics.kpis.twrPct, null);
+  assert.equal(authAnalytics.kpis.twrConfidence, 'Unavailable');
+
+  const demoAnalytics = computePortfolioAnalytics(
+    seed,
+    fifo.holdings,
+    fifo.realizedEvents,
+    'ALL',
+    '2026-12-18',
+    { includeIllustrativeSeries: true },
+  );
+  assert.equal(demoAnalytics.kpis.isHistoricalSeriesIllustrative, true);
+  assert.equal(demoAnalytics.performanceSeries.length, 12);
+});
+

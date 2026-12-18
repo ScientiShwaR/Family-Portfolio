@@ -4,6 +4,7 @@ import {
   getTaxRegimeConfig,
   isLongTermEquity,
 } from './formatters.ts';
+import { getTodayIso } from './normalisers.ts';
 import type {
   CorporateAction,
   DataConfidence,
@@ -31,7 +32,7 @@ export interface FifoEngineResult {
  */
 export function runFifoTaxEngine(
   dataset: WorkspaceDataset,
-  referenceDateIso: string = '2026-12-17',
+  referenceDateIso: string = getTodayIso(),
 ): FifoEngineResult {
   const memberById = new Map(dataset.members.map((m) => [m.id, m]));
   const dematById = new Map(dataset.dematAccounts.map((d) => [d.id, d]));
@@ -126,7 +127,11 @@ export function runFifoTaxEngine(
               notes: `Bonus allotment (${ca.ratioNumerator}:${ca.ratioDenominator})`,
             });
           }
-        } else if (ca.actionType === 'DEMERGER' && ca.costAllocationPct !== undefined) {
+        } else if (
+          ca.actionType === 'DEMERGER' &&
+          ca.costAllocationPct !== undefined &&
+          ca.costAllocationPct !== null
+        ) {
           const keepPct = (100 - ca.costAllocationPct) / 100;
           const demergedPct = ca.costAllocationPct / 100;
           for (const lot of lots) {
@@ -185,7 +190,13 @@ export function runFifoTaxEngine(
 
     if (tx.type === 'BUY' || tx.type === 'OPENING_BALANCE' || tx.type === 'TRANSFER_IN') {
       // Allowable acquisition cost EXCLUDES STT (per Income-tax Act Sec 48)
-      const allowableCharges = tx.brokerage + tx.stampDuty + tx.exchangeCharges + tx.gst;
+      const allowableCharges =
+        (tx.brokerage ?? 0) +
+        (tx.stampDuty ?? 0) +
+        (tx.exchangeCharges ?? 0) +
+        (tx.gst ?? 0) +
+        (tx.sebiCharges ?? 0) +
+        (tx.otherCharges ?? 0);
       const totalCost = tx.isUnknownCost ? 0 : tx.grossAmount + allowableCharges;
       const costPerShare = tx.quantity > 0 && !tx.isUnknownCost ? totalCost / tx.quantity : 0;
 
@@ -212,7 +223,13 @@ export function runFifoTaxEngine(
       const member = memberById.get(tx.memberId);
       const sec = securityByIsin.get(tx.isin);
       // Allowable transfer expenses exclude STT
-      const allowableSaleCharges = tx.brokerage + tx.stampDuty + tx.exchangeCharges + tx.gst;
+      const allowableSaleCharges =
+        (tx.brokerage ?? 0) +
+        (tx.stampDuty ?? 0) +
+        (tx.exchangeCharges ?? 0) +
+        (tx.gst ?? 0) +
+        (tx.sebiCharges ?? 0) +
+        (tx.otherCharges ?? 0);
       const saleChargePerShare = tx.quantity > 0 ? allowableSaleCharges / tx.quantity : 0;
       const fy = getIndianFinancialYear(tx.tradeDate);
       const regime = getTaxRegimeConfig(fy, tx.tradeDate);
@@ -241,7 +258,8 @@ export function runFifoTaxEngine(
           !lot.isUnknownCost &&
           longTerm &&
           lot.acquisitionDate < '2018-02-01' &&
-          sec?.fmv2018Jan31 !== undefined
+          sec?.fmv2018Jan31 !== undefined &&
+          sec.fmv2018Jan31 !== null
         ) {
           const step1 = Math.min(sec.fmv2018Jan31, tx.pricePerShare);
           const grandfathered = Math.max(lot.costPerShare, step1);
@@ -323,6 +341,9 @@ export function runFifoTaxEngine(
       continue;
     }
 
+    const hasMarketPrice = sec.currentPrice !== null && sec.currentPrice !== undefined;
+    const effectivePrice = hasMarketPrice ? sec.currentPrice! : 0;
+
     let knownCostQuantity = 0;
     let unknownCostQuantity = 0;
     let costBasisKnown = 0;
@@ -338,11 +359,13 @@ export function runFifoTaxEngine(
         // For unrealized Section 112A preview, evaluate grandfathering against current price if acquired pre-Feb-2018
         let displayUnitCost = lot.costPerShare;
         if (
+          hasMarketPrice &&
           lot.acquisitionDate < '2018-02-01' &&
           sec.fmv2018Jan31 !== undefined &&
+          sec.fmv2018Jan31 !== null &&
           isLongTermEquity(lot.acquisitionDate, referenceDateIso)
         ) {
-          const gf = Math.max(lot.costPerShare, Math.min(sec.fmv2018Jan31, sec.currentPrice));
+          const gf = Math.max(lot.costPerShare, Math.min(sec.fmv2018Jan31, effectivePrice));
           if (gf > lot.costPerShare) {
             lot.grandfatheredCostPerShare = gf;
             lot.isGrandfathered = true;
@@ -363,13 +386,14 @@ export function runFifoTaxEngine(
       }
     }
 
-    const marketValue = quantity * sec.currentPrice;
+    const marketValue = hasMarketPrice ? quantity * effectivePrice : 0;
     totalPortfolioMarketValue += marketValue;
 
-    const marketValueKnownCost = knownCostQuantity * sec.currentPrice;
+    const marketValueKnownCost = hasMarketPrice ? knownCostQuantity * effectivePrice : 0;
     const hasUnknown = unknownCostQuantity > 0.0001;
-    // Never fabricate complete unrealized P&L when acquisition cost is unknown
-    const unrealizedPnl = hasUnknown ? null : marketValueKnownCost - costBasisKnown;
+    // Never fabricate complete unrealized P&L when acquisition cost or market price is unknown
+    const unrealizedPnl =
+      hasUnknown || !hasMarketPrice ? null : marketValueKnownCost - costBasisKnown;
     const unrealizedPnlPct =
       unrealizedPnl !== null && costBasisKnown > 0
         ? (unrealizedPnl / costBasisKnown) * 100
@@ -377,15 +401,17 @@ export function runFifoTaxEngine(
     const avgCostPerShare =
       !hasUnknown && knownCostQuantity > 0 ? costBasisKnown / knownCostQuantity : null;
 
-    const dayChangeAmount = quantity * (sec.currentPrice - sec.previousClose);
+    const hasPrevClose = sec.previousClose !== null && sec.previousClose !== undefined;
+    const dayChangeAmount =
+      hasMarketPrice && hasPrevClose ? quantity * (effectivePrice - sec.previousClose!) : 0;
     const dayChangePct =
-      sec.previousClose > 0
-        ? ((sec.currentPrice - sec.previousClose) / sec.previousClose) * 100
+      hasMarketPrice && hasPrevClose && sec.previousClose! > 0
+        ? ((effectivePrice - sec.previousClose!) / sec.previousClose!) * 100
         : 0;
 
     const openIssueCount = openIssuesByHoldingKey.get(key) ?? 0;
     let confidence: DataConfidence = 'Verified';
-    if (hasUnknown) {
+    if (!hasMarketPrice || hasUnknown) {
       confidence = 'Incomplete';
     } else if (sec.priceConfidence === 'Estimated' || openIssueCount > 0) {
       confidence = 'Estimated';
@@ -405,16 +431,16 @@ export function runFifoTaxEngine(
       isin: sec.isin,
       symbol: sec.symbol,
       securityName: sec.name,
-      sector: sec.sector,
-      industry: sec.industry,
-      marketCap: sec.marketCap,
+      sector: sec.sector ?? 'Unclassified',
+      industry: sec.industry ?? 'Unclassified',
+      marketCap: sec.marketCap ?? null,
       quantity,
       knownCostQuantity,
       unknownCostQuantity,
       avgCostPerShare,
       costBasisKnown,
-      currentPrice: sec.currentPrice,
-      previousClose: sec.previousClose,
+      currentPrice: sec.currentPrice ?? null,
+      previousClose: sec.previousClose ?? null,
       dayChangeAmount,
       dayChangePct,
       marketValue,

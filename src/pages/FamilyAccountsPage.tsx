@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Building2, CheckCircle2, Circle, Database, Plus, RotateCcw, Shield } from 'lucide-react';
 import { usePortfolio } from '../state/PortfolioProvider.tsx';
+import { evaluateOnboardingProgress } from '../domain/onboardingStatus.ts';
 import { formatDateIN, formatINR } from '../domain/formatters.ts';
 import type { Relationship, TaxStatus } from '../domain/types.ts';
 import {
@@ -29,6 +30,7 @@ export const FamilyAccountsPage: React.FC<{
     mode,
     firebaseUser,
     dataset,
+    holdings,
     switchToAuthenticated,
     switchToDemo,
     resetDemoData,
@@ -128,7 +130,12 @@ export const FamilyAccountsPage: React.FC<{
     setBankModal(false);
   };
 
-  const completedCount = dataset.onboardingCompletedSteps.length;
+  const onboardingEvaluation = useMemo(
+    () => evaluateOnboardingProgress(dataset, holdings),
+    [dataset, holdings],
+  );
+  const evalByStep = new Map(onboardingEvaluation.map((ev) => [ev.step, ev]));
+  const completedCount = onboardingEvaluation.filter((ev) => ev.completed).length;
 
   return (
     <div className="space-y-6">
@@ -224,11 +231,21 @@ export const FamilyAccountsPage: React.FC<{
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {ONBOARDING_STEPS.map((s) => {
-            const done = dataset.onboardingCompletedSteps.includes(s.step);
+            const evalItem = evalByStep.get(s.step);
+            const done = evalItem?.completed ?? false;
             return (
               <button
                 key={s.step}
-                onClick={() => void toggleOnboardingStep(s.step)}
+                type="button"
+                onClick={() => {
+                  if (s.step === 8) {
+                    void toggleOnboardingStep(8);
+                  } else if (s.step >= 4 && s.step <= 6) {
+                    onNavigate('/documents');
+                  } else if (s.step === 7) {
+                    onNavigate('/attention');
+                  }
+                }}
                 className={cn(
                   'rounded-lg border p-3 text-left transition-colors cursor-pointer',
                   done
@@ -246,7 +263,9 @@ export const FamilyAccountsPage: React.FC<{
                     <Circle className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
                   )}
                 </div>
-                <p className="text-[11px] text-[var(--text-muted)] mt-1">{s.desc}</p>
+                <p className="text-[11px] text-[var(--text-muted)] mt-1">
+                  {evalItem?.reason ?? s.desc}
+                </p>
               </button>
             );
           })}

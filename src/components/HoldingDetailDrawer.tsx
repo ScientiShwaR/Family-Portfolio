@@ -139,7 +139,9 @@ export const HoldingDetailDrawer: React.FC<{
                 {formatQty(selectedHolding.quantity)}
               </div>
               <div className="text-[11px] text-[var(--text-muted)] font-mono-num mt-0.5">
-                LTP {formatINR(selectedHolding.currentPrice, { decimals: 2 })}
+                {selectedHolding.currentPrice !== null
+                  ? `LTP ${formatINR(selectedHolding.currentPrice, { decimals: 2 })}`
+                  : 'Quote Unavailable'}
               </div>
             </SurfaceCard>
             <SurfaceCard className="p-3.5">
@@ -314,8 +316,24 @@ export const HoldingDetailDrawer: React.FC<{
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
                   {txs.map((tx) => {
+                    const chargesMissing =
+                      tx.brokerage === null &&
+                      tx.stt === null &&
+                      tx.stampDuty === null &&
+                      tx.exchangeCharges === null &&
+                      tx.gst === null &&
+                      (tx.sebiCharges ?? null) === null &&
+                      (tx.dpCharges ?? null) === null &&
+                      (tx.otherCharges ?? null) === null;
                     const totalCharges =
-                      tx.brokerage + tx.stt + tx.stampDuty + tx.exchangeCharges + tx.gst;
+                      (tx.brokerage ?? 0) +
+                      (tx.stt ?? 0) +
+                      (tx.stampDuty ?? 0) +
+                      (tx.exchangeCharges ?? 0) +
+                      (tx.gst ?? 0) +
+                      (tx.sebiCharges ?? 0) +
+                      (tx.dpCharges ?? 0) +
+                      (tx.otherCharges ?? 0);
                     return (
                       <tr key={tx.id}>
                         <td className="px-3.5 py-2.5 font-mono-num">{formatDateIN(tx.tradeDate)}</td>
@@ -327,7 +345,7 @@ export const HoldingDetailDrawer: React.FC<{
                           {tx.isUnknownCost ? 'Unknown' : formatINR(tx.pricePerShare, { decimals: 2 })}
                         </td>
                         <td className="px-3.5 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
-                          {formatINR(totalCharges, { decimals: 2 })}
+                          {chargesMissing ? '—' : formatINR(totalCharges, { decimals: 2 })}
                         </td>
                       </tr>
                     );

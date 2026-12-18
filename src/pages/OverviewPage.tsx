@@ -155,7 +155,9 @@ export const OverviewPage: React.FC<{
           value={kpis.xirrPct !== null ? formatPct(kpis.xirrPct, { showPlus: false }) : 'Incomplete'}
           subtext={
             kpis.xirrPct !== null
-              ? `12M TWR est. ${formatPct(kpis.twrPct)}`
+              ? kpis.twrPct !== null
+                ? `12M TWR est. ${formatPct(kpis.twrPct)}`
+                : 'Historical TWR unavailable'
               : `${kpis.unknownCostHoldingsCount} lot missing cost`
           }
           scope="Money-weighted return"
@@ -173,7 +175,9 @@ export const OverviewPage: React.FC<{
             <div>
               <h2 className="text-base font-semibold">Portfolio Valuation vs. Invested Capital</h2>
               <p className="text-xs text-[var(--text-muted)]">
-                Trailing 12-month trajectory compared with Nifty 50 proxy · {scopeLabel}
+                {kpis.isHistoricalSeriesIllustrative
+                  ? `Illustrative demo trajectory compared with Nifty 50 proxy · ${scopeLabel}`
+                  : `Historical daily price series unavailable until EOD valuations are recorded · ${scopeLabel}`}
               </p>
             </div>
             <button
@@ -339,8 +343,11 @@ export const OverviewPage: React.FC<{
                     </span>
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)] font-mono-num mt-0.5">
-                    {h.quantity} sh @ {formatINR(h.currentPrice, { decimals: 2 })} ·{' '}
-                    {h.portfolioWeightPct.toFixed(1)}%
+                    {h.quantity} sh @{' '}
+                    {h.currentPrice !== null
+                      ? formatINR(h.currentPrice, { decimals: 2 })
+                      : 'Quote Unavailable'}{' '}
+                    · {h.portfolioWeightPct.toFixed(1)}%
                   </div>
                 </div>
                 <div className="text-right shrink-0">
