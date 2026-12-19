@@ -38,6 +38,22 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function extractWorkspaceAccessToken(req: express.Request): string {
+  const bodyToken = (req.body as { workspaceAccessToken?: unknown } | undefined)
+    ?.workspaceAccessToken;
+  if (typeof bodyToken === 'string' && bodyToken.trim()) {
+    return bodyToken.trim();
+  }
+  const headerToken =
+    req.headers['x-workspace-access-token'] ??
+    req.headers['x-gmail-access-token'] ??
+    req.headers['x-google-access-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  return '';
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -290,6 +306,7 @@ async function startServer() {
     normalisedRecords: z
       .array(NormalisedExtractionRecordSchema.omit({ extractionRunId: true, documentId: true }))
       .optional(),
+    workspaceAccessToken: z.string().optional(),
   });
 
   app.post('/api/documents/acquire', requireAuth, async (req: AuthRequest, res) => {
@@ -347,10 +364,7 @@ async function startServer() {
         return;
       }
 
-      const workspaceTokenHeader =
-        req.headers['x-google-access-token'] ?? req.headers['x-gmail-access-token'];
-      const googleToken =
-        typeof workspaceTokenHeader === 'string' ? workspaceTokenHeader.trim() : '';
+      const googleToken = extractWorkspaceAccessToken(req);
 
       const memberRow = parsed.data.memberId
         ? ctx.members.find((m) => m.id === parsed.data.memberId)
@@ -482,6 +496,7 @@ async function startServer() {
   app.post('/api/documents/:id/retry-archive', requireAuth, async (req: AuthRequest, res) => {
     const bodySchema = z.object({
       base64Bytes: z.string().optional(),
+      workspaceAccessToken: z.string().optional(),
     });
     const parsed = bodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -489,13 +504,11 @@ async function startServer() {
       return;
     }
 
-    const workspaceTokenHeader =
-      req.headers['x-google-access-token'] ?? req.headers['x-gmail-access-token'];
-    const googleToken =
-      typeof workspaceTokenHeader === 'string' ? workspaceTokenHeader.trim() : '';
+    const googleToken = extractWorkspaceAccessToken(req);
     if (!googleToken) {
-      res.status(400).json({
-        error: 'Google Workspace access token required to upload to Google Drive.',
+      res.status(401).json({
+        error: 'Google Workspace access token required to upload to Google Drive. Please reconnect Google.',
+        code: 'WORKSPACE_TOKEN_MISSING',
       });
       return;
     }
@@ -612,14 +625,12 @@ async function startServer() {
     }
   });
 
-  app.get('/api/documents/:id/content', requireAuth, async (req: AuthRequest, res) => {
-    const workspaceTokenHeader =
-      req.headers['x-google-access-token'] ?? req.headers['x-gmail-access-token'];
-    const googleToken =
-      typeof workspaceTokenHeader === 'string' ? workspaceTokenHeader.trim() : '';
+  const handleDocumentContent = async (req: AuthRequest, res: express.Response) => {
+    const googleToken = extractWorkspaceAccessToken(req);
     if (!googleToken) {
       res.status(401).json({
-        error: 'Google Workspace access token required to retrieve original from Drive.',
+        error: 'Google Workspace access token required to retrieve original from Drive. Please reconnect Google.',
+        code: 'WORKSPACE_TOKEN_MISSING',
       });
       return;
     }
@@ -653,10 +664,18 @@ async function startServer() {
       res.send(bytes);
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to retrieve Drive file';
-      const status = msg.includes('SHA-256 integrity verification failed') ? 422 : 502;
+      const errStatus = (error as { status?: number })?.status;
+      const status =
+        errStatus === 401 || errStatus === 403
+          ? errStatus
+          : msg.includes('SHA-256 integrity verification failed')
+            ? 422
+            : 502;
       res.status(status).json({ error: msg });
     }
-  });
+  };
+  app.get('/api/documents/:id/content', requireAuth, handleDocumentContent);
+  app.post('/api/documents/:id/content', requireAuth, handleDocumentContent);
 
   app.post('/api/documents/:id/extraction-runs', requireAuth, async (req: AuthRequest, res) => {
     const bodySchema = z.object({
@@ -723,13 +742,13 @@ async function startServer() {
     }
   });
 
-  // Server-side Gmail read-only discovery proxy (pagination, MIME recursion, forwarded metadata, dedup)
-  app.get('/api/gmail/statements', requireAuth, async (req: AuthRequest, res) => {
-    const tokenHeader = req.headers['x-google-access-token'] ?? req.headers['x-gmail-access-token'];
-    const gmailToken = typeof tokenHeader === 'string' ? tokenHeader.trim() : '';
+  // Server-side Gmail read-only discovery proxy (POST body immune to proxy header stripping; GET also supported)
+  const handleGmailStatements = async (req: AuthRequest, res: express.Response) => {
+    const gmailToken = extractWorkspaceAccessToken(req);
     if (!gmailToken) {
-      res.status(400).json({
-        error: 'Missing Google access token. Please re-authenticate with Google to authorize Gmail read-only sync.',
+      res.status(401).json({
+        error: 'Missing Google access token. Please click Reconnect Google (Gmail & Drive) to authorize read-only sync.',
+        code: 'WORKSPACE_TOKEN_MISSING',
       });
       return;
     }
@@ -747,15 +766,34 @@ async function startServer() {
         }
       }
 
-      const q = typeof req.query['q'] === 'string' ? req.query['q'] : undefined;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const q =
+        typeof body['q'] === 'string'
+          ? body['q']
+          : typeof req.query['q'] === 'string'
+            ? req.query['q']
+            : undefined;
       const pageToken =
-        typeof req.query['pageToken'] === 'string' ? req.query['pageToken'] : undefined;
+        typeof body['pageToken'] === 'string'
+          ? body['pageToken']
+          : typeof req.query['pageToken'] === 'string'
+            ? req.query['pageToken']
+            : undefined;
       const afterIsoDate =
-        typeof req.query['after'] === 'string' ? req.query['after'] : undefined;
+        typeof body['after'] === 'string'
+          ? body['after']
+          : typeof req.query['after'] === 'string'
+            ? req.query['after']
+            : undefined;
       const maxResultsRaw =
-        typeof req.query['maxResults'] === 'string' ? Number(req.query['maxResults']) : 20;
-      const labelIdsRaw =
-        typeof req.query['labelIds'] === 'string' && req.query['labelIds'].trim()
+        typeof body['maxResults'] === 'number'
+          ? body['maxResults']
+          : typeof req.query['maxResults'] === 'string'
+            ? Number(req.query['maxResults'])
+            : 20;
+      const labelIdsRaw = Array.isArray(body['labelIds'])
+        ? body['labelIds'].filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : typeof req.query['labelIds'] === 'string' && req.query['labelIds'].trim()
           ? req.query['labelIds'].split(',').map((s) => s.trim()).filter(Boolean)
           : undefined;
 
@@ -775,28 +813,48 @@ async function startServer() {
       const message = error instanceof Error ? error.message : 'Failed to scan Gmail attachments.';
       res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
     }
-  });
+  };
+  app.get('/api/gmail/statements', requireAuth, handleGmailStatements);
+  app.post('/api/gmail/statements', requireAuth, handleGmailStatements);
 
-  // Download an individual Gmail attachment (base64url -> standard base64) for deterministic parsing & archival
-  app.get('/api/gmail/attachment', requireAuth, async (req: AuthRequest, res) => {
-    const tokenHeader = req.headers['x-google-access-token'] ?? req.headers['x-gmail-access-token'];
-    const gmailToken = typeof tokenHeader === 'string' ? tokenHeader.trim() : '';
-    const messageId = typeof req.query['messageId'] === 'string' ? req.query['messageId'].trim() : '';
+  // Download an individual Gmail attachment (POST body immune to proxy header stripping; GET also supported)
+  const handleGmailAttachment = async (req: AuthRequest, res: express.Response) => {
+    const gmailToken = extractWorkspaceAccessToken(req);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const messageId =
+      typeof body['messageId'] === 'string'
+        ? body['messageId'].trim()
+        : typeof req.query['messageId'] === 'string'
+          ? req.query['messageId'].trim()
+          : '';
     const attachmentId =
-      typeof req.query['attachmentId'] === 'string' ? req.query['attachmentId'].trim() : '';
+      typeof body['attachmentId'] === 'string'
+        ? body['attachmentId'].trim()
+        : typeof req.query['attachmentId'] === 'string'
+          ? req.query['attachmentId'].trim()
+          : '';
     const filename =
-      typeof req.query['filename'] === 'string' ? req.query['filename'].trim() : 'statement.pdf';
+      typeof body['filename'] === 'string'
+        ? body['filename'].trim()
+        : typeof req.query['filename'] === 'string'
+          ? req.query['filename'].trim()
+          : 'statement.pdf';
     const mimeType =
-      typeof req.query['mimeType'] === 'string'
-        ? req.query['mimeType'].trim()
-        : 'application/octet-stream';
+      typeof body['mimeType'] === 'string'
+        ? body['mimeType'].trim()
+        : typeof req.query['mimeType'] === 'string'
+          ? req.query['mimeType'].trim()
+          : 'application/octet-stream';
 
     if (!gmailToken) {
-      res.status(400).json({ error: 'Missing Google access token.' });
+      res.status(401).json({
+        error: 'Missing Google access token. Please click Reconnect Google (Gmail & Drive) to authorize access.',
+        code: 'WORKSPACE_TOKEN_MISSING',
+      });
       return;
     }
     if (!messageId || !attachmentId) {
-      res.status(400).json({ error: 'Both messageId and attachmentId query parameters are required.' });
+      res.status(400).json({ error: 'Both messageId and attachmentId are required.' });
       return;
     }
 
@@ -818,7 +876,9 @@ async function startServer() {
       const message = error instanceof Error ? error.message : 'Unable to fetch Gmail attachment.';
       res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
     }
-  });
+  };
+  app.get('/api/gmail/attachment', requireAuth, handleGmailAttachment);
+  app.post('/api/gmail/attachment', requireAuth, handleGmailAttachment);
 
   if (process.env['NODE_ENV'] !== 'production') {
     const { createServer: createViteServer } = await import('vite');

@@ -47,6 +47,8 @@ export const DocumentsPage: React.FC = () => {
     discoveredGmailAttachments,
     gmailNextPageToken,
     gmailQuery,
+    hasLiveGoogleToken,
+    reconnectGoogleWorkspace,
     runGmailDiscovery,
     fetchGmailAttachment,
   } = usePortfolio();
@@ -78,6 +80,7 @@ export const DocumentsPage: React.FC = () => {
   const [unlockDocPass, setUnlockDocPass] = useState('');
   const [previewDoc, setPreviewDoc] = useState<FinancialDocument | null>(null);
   const [isSyncingGmail, setIsSyncingGmail] = useState(false);
+  const [isReconnectingGoogle, setIsReconnectingGoogle] = useState(false);
   const [isLoadingMoreGmail, setIsLoadingMoreGmail] = useState(false);
   const [searchFilterInput, setSearchFilterInput] = useState(gmailQuery);
   const [importingAttId, setImportingAttId] = useState<string | null>(null);
@@ -357,12 +360,28 @@ export const DocumentsPage: React.FC = () => {
     }
   };
 
+  const handleReconnectGoogle = async () => {
+    setIsReconnectingGoogle(true);
+    try {
+      const ok = await reconnectGoogleWorkspace();
+      if (ok) {
+        setGmailResultMsg('Google session refreshed. You can scan Gmail and archive originals to Drive now.');
+      }
+    } finally {
+      setIsReconnectingGoogle(false);
+    }
+  };
+
   const handleGmailSync = async () => {
     setIsSyncingGmail(true);
     try {
       const res = await runGmailDiscovery({ q: searchFilterInput });
       setGmailResultMsg(res.message);
-      toast.success(res.message);
+      if (res.discovered > 0 || !res.message.toLowerCase().includes('reconnect')) {
+        toast.success(res.message);
+      } else {
+        toast.warning(res.message);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gmail scan failed';
       setGmailResultMsg(msg);
@@ -995,13 +1014,31 @@ export const DocumentsPage: React.FC = () => {
                     key={src.id}
                     className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 text-xs"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium">{src.emailAddress}</span>
-                      <span className="text-[var(--positive)]">{src.status}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium truncate">{src.emailAddress}</span>
+                      <span
+                        className={cn(
+                          'shrink-0 font-medium',
+                          mode === 'demo' || hasLiveGoogleToken
+                            ? 'text-[var(--positive)]'
+                            : 'text-[var(--warning)]',
+                        )}
+                      >
+                        {mode === 'demo'
+                          ? src.status
+                          : hasLiveGoogleToken
+                            ? 'Session active'
+                            : 'Re-auth needed'}
+                      </span>
                     </div>
                     <div className="text-[var(--text-muted)] mt-1">
-                      Labels: {src.labels.join(', ')} · Discovered {src.discoveredCount} docs
+                      Labels: {src.labels.join(', ')} · Last saved scan: {src.discoveredCount} docs
                     </div>
+                    {mode === 'authenticated' && !hasLiveGoogleToken && (
+                      <div className="text-[11px] text-[var(--warning)] mt-1.5">
+                        Saved database history is visible. Reconnect Google to refresh live read-only Gmail &amp; Drive access for this browser session.
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1070,15 +1107,30 @@ export const DocumentsPage: React.FC = () => {
             )}
           </div>
 
-          <PrimaryButton
-            variant="secondary"
-            onClick={() => void handleGmailSync()}
-            disabled={isSyncingGmail}
-            className="w-full"
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', isSyncingGmail && 'animate-spin')} />
-            {isSyncingGmail ? 'Scanning Inbox...' : 'Scan Financial Inbox'}
-          </PrimaryButton>
+          <div className="space-y-2">
+            {mode === 'authenticated' && !hasLiveGoogleToken && (
+              <PrimaryButton
+                variant="primary"
+                onClick={() => void handleReconnectGoogle()}
+                disabled={isReconnectingGoogle}
+                className="w-full"
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', isReconnectingGoogle && 'animate-spin')} />
+                {isReconnectingGoogle
+                  ? 'Requesting Google Permission...'
+                  : 'Reconnect Google (Gmail & Drive)'}
+              </PrimaryButton>
+            )}
+            <PrimaryButton
+              variant="secondary"
+              onClick={() => void handleGmailSync()}
+              disabled={isSyncingGmail}
+              className="w-full"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', isSyncingGmail && 'animate-spin')} />
+              {isSyncingGmail ? 'Scanning Inbox...' : 'Scan Financial Inbox'}
+            </PrimaryButton>
+          </div>
         </SurfaceCard>
       </div>
 

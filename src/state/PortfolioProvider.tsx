@@ -5,10 +5,13 @@ import { toast } from 'sonner';
 import {
   auth,
   authFetch,
+  clearCachedGoogleAccessToken,
   getCachedGoogleAccessToken,
   refreshGoogleWorkspaceAccess,
   signInWithGoogle,
   signOutGoogle,
+  subscribeWorkspaceTokenStatus,
+  WORKSPACE_TOKEN_HEADER,
 } from '../lib/firebase.ts';
 import { createDemoSeedDataset } from '../domain/demoSeed.ts';
 import { runFifoTaxEngine } from '../domain/fifoTaxEngine.ts';
@@ -111,6 +114,7 @@ interface PortfolioContextValue {
   mode: OperatingMode;
   firebaseUser: User | null;
   authLoading: boolean;
+  hasLiveGoogleToken: boolean;
   isSyncingPrivate: boolean;
   privateLoadError: string | null;
   theme: 'dark' | 'light';
@@ -136,6 +140,7 @@ interface PortfolioContextValue {
   setPwaNotificationsEnabled: (enabled: boolean) => void;
   // Mode & Auth
   switchToAuthenticated: () => Promise<void>;
+  reconnectGoogleWorkspace: () => Promise<boolean>;
   switchToDemo: () => Promise<void>;
   resetDemoData: () => void;
   // Mutations
@@ -199,6 +204,9 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [mode, setMode] = useState<OperatingMode>('demo');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [hasLiveGoogleToken, setHasLiveGoogleToken] = useState<boolean>(
+    () => getCachedGoogleAccessToken() !== null,
+  );
 
   const [demoDataset, setDemoDataset] = useState<WorkspaceDataset>(() =>
     loadDemoDatasetFromStorage(),
@@ -252,16 +260,20 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [demoDataset]);
 
-  // Listen to Firebase Auth state
+  // Listen to Firebase Auth state & reactive in-memory Workspace token status
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthLoading(false);
       if (!user && mode === 'authenticated') {
         setMode('demo');
       }
     });
-    return unsub;
+    const unsubToken = subscribeWorkspaceTokenStatus(setHasLiveGoogleToken);
+    return () => {
+      unsubAuth();
+      unsubToken();
+    };
   }, [mode]);
 
   // Cmd/Ctrl+K shortcut for Command Palette
@@ -369,10 +381,32 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setSelectedMemberId('ALL');
       setSelectedHoldingKey(null);
       setMode('authenticated');
-      toast.success(`Signed in as ${res.user.email} (Private Cloud SQL Mode)`);
+      if (res.gmailAccessToken) {
+        toast.success(`Signed in as ${res.user.email} (Gmail & Drive session active)`);
+      } else {
+        toast.warning(
+          `Signed in as ${res.user.email}, but Google did not return a Gmail/Drive token. Click Reconnect Google in Documents.`,
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed';
       toast.error(msg);
+    }
+  };
+
+  const reconnectGoogleWorkspace = async (): Promise<boolean> => {
+    try {
+      const token = await refreshGoogleWorkspaceAccess({ forceConsent: true });
+      if (!token) {
+        toast.error('Google did not return an access token. Please allow pop-ups and grant Gmail & Drive permissions.');
+        return false;
+      }
+      toast.success('Google Gmail (read-only) and Drive permissions refreshed for this session.');
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reconnect Google permissions';
+      toast.error(msg);
+      return false;
     }
   };
 
@@ -501,11 +535,29 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     toast.success(`Corporate action applied to ${ca.symbol}`);
   };
 
-  const ensureGoogleToken = async (interactive = false): Promise<string | null> => {
-    const existing = getCachedGoogleAccessToken();
-    if (existing) return existing;
+  const ensureGoogleToken = async (
+    interactive = false,
+    forceConsent = false,
+  ): Promise<string | null> => {
+    if (!forceConsent) {
+      const existing = getCachedGoogleAccessToken();
+      if (existing) return existing;
+    }
     if (!interactive) return null;
-    return await refreshGoogleWorkspaceAccess();
+    return await refreshGoogleWorkspaceAccess({ forceConsent });
+  };
+
+  const clearTokenIfWorkspaceAuthError = (status: number, message?: string) => {
+    const lower = (message ?? '').toLowerCase();
+    if (
+      status === 401 ||
+      lower.includes('expired') ||
+      lower.includes('invalid authentication') ||
+      lower.includes('insufficient authentication scopes') ||
+      lower.includes('missing google access token')
+    ) {
+      clearCachedGoogleAccessToken();
+    }
   };
 
   const acquireAndArchiveDocument = async ({
@@ -639,7 +691,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const headers: Record<string, string> = {};
     if (googleToken) {
-      headers['x-google-access-token'] = googleToken;
+      headers[WORKSPACE_TOKEN_HEADER] = googleToken;
     }
 
     const pendingDocId = makeId('doc');
@@ -657,6 +709,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         mimeType: file.type || 'application/octet-stream',
         sourceType,
         base64Bytes,
+        workspaceAccessToken: googleToken ?? undefined,
         templateType: parseOutcome.templateDetected,
         documentCategory: parseOutcome.documentCategory ?? parseOutcome.templateDetected,
         memberId: memberId || undefined,
@@ -717,11 +770,15 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const base64Bytes = file ? await fileToBase64(file) : undefined;
     const res = await authFetch(`/api/documents/${encodeURIComponent(docId)}/retry-archive`, {
       method: 'POST',
-      headers: { 'x-google-access-token': token },
-      body: JSON.stringify(base64Bytes ? { base64Bytes } : {}),
+      headers: { [WORKSPACE_TOKEN_HEADER]: token },
+      body: JSON.stringify({
+        ...(base64Bytes ? { base64Bytes } : {}),
+        workspaceAccessToken: token,
+      }),
     });
     if (!res.ok) {
       const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      clearTokenIfWorkspaceAuthError(res.status, errBody.error);
       throw new Error(errBody.error || 'Drive archive retry failed');
     }
     const data = (await res.json()) as { archiveStatus: string };
@@ -742,10 +799,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       throw new Error('Google authorization required to retrieve original from Drive.');
     }
     const res = await authFetch(`/api/documents/${encodeURIComponent(doc.id)}/content`, {
-      headers: { 'x-google-access-token': token },
+      method: 'POST',
+      headers: { [WORKSPACE_TOKEN_HEADER]: token },
+      body: JSON.stringify({ workspaceAccessToken: token }),
     });
     if (!res.ok) {
       const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      clearTokenIfWorkspaceAuthError(res.status, errBody.error);
       throw new Error(errBody.error || 'Unable to retrieve verified original from Google Drive');
     }
     const verifiedHeader = res.headers.get('X-Sha256-Verified');
@@ -775,10 +835,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       throw new Error('Google authorization required to retrieve original from Drive.');
     }
     const res = await authFetch(`/api/documents/${encodeURIComponent(doc.id)}/content`, {
-      headers: { 'x-google-access-token': token },
+      method: 'POST',
+      headers: { [WORKSPACE_TOKEN_HEADER]: token },
+      body: JSON.stringify({ workspaceAccessToken: token }),
     });
     if (!res.ok) {
       const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      clearTokenIfWorkspaceAuthError(res.status, errBody.error);
       throw new Error(errBody.error || 'Unable to fetch Drive original for re-extraction');
     }
     const blob = await res.blob();
@@ -889,7 +952,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const token = await ensureGoogleToken(false);
       const base64Bytes = await fileToBase64(file);
       const headers: Record<string, string> = {};
-      if (token) headers['x-google-access-token'] = token;
+      if (token) headers[WORKSPACE_TOKEN_HEADER] = token;
 
       const acqNormalised = rows.map((r) => toNormalisedExtractionRecord(targetDocId, r));
       const acqRes = await authFetch('/api/documents/acquire', {
@@ -902,6 +965,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           mimeType: doc.mimeType,
           sourceType: doc.sourceType,
           base64Bytes,
+          workspaceAccessToken: token ?? undefined,
           templateType: doc.templateType,
           documentCategory: doc.documentCategory ?? doc.templateType,
           memberId,
@@ -1574,21 +1638,23 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (!gmailToken) {
       return {
         discovered: 0,
-        message: 'Please sign in again via Google to grant fresh read-only Gmail access.',
+        message: 'Google access token unavailable. Click Reconnect Google (Gmail & Drive) to authorize read-only sync.',
       };
     }
 
-    const params = new URLSearchParams();
-    if (queryText.trim()) params.set('q', queryText.trim());
-    if (options?.pageToken) params.set('pageToken', options.pageToken);
-    if (options?.afterIsoDate) params.set('after', options.afterIsoDate);
-
-    const qs = params.toString();
-    const res = await authFetch(`/api/gmail/statements${qs ? `?${qs}` : ''}`, {
-      headers: { 'x-google-access-token': gmailToken },
+    const res = await authFetch('/api/gmail/statements', {
+      method: 'POST',
+      headers: { [WORKSPACE_TOKEN_HEADER]: gmailToken },
+      body: JSON.stringify({
+        workspaceAccessToken: gmailToken,
+        ...(queryText.trim() ? { q: queryText.trim() } : {}),
+        ...(options?.pageToken ? { pageToken: options.pageToken } : {}),
+        ...(options?.afterIsoDate ? { after: options.afterIsoDate } : {}),
+      }),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
+      clearTokenIfWorkspaceAuthError(res.status, err.error);
       throw new Error(err.error || 'Gmail sync failed');
     }
 
@@ -1714,17 +1780,20 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       throw new Error('Missing Gmail access token. Please sign in with Google again.');
     }
 
-    const params = new URLSearchParams({
-      messageId: att.messageId,
-      attachmentId: att.attachmentId,
-      filename: att.filename,
-      mimeType: att.mimeType,
-    });
-    const res = await authFetch(`/api/gmail/attachment?${params.toString()}`, {
-      headers: { 'x-google-access-token': gmailToken },
+    const res = await authFetch('/api/gmail/attachment', {
+      method: 'POST',
+      headers: { [WORKSPACE_TOKEN_HEADER]: gmailToken },
+      body: JSON.stringify({
+        workspaceAccessToken: gmailToken,
+        messageId: att.messageId,
+        attachmentId: att.attachmentId,
+        filename: att.filename,
+        mimeType: att.mimeType,
+      }),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
+      clearTokenIfWorkspaceAuthError(res.status, err.error);
       throw new Error(err.error || 'Unable to download attachment from Gmail');
     }
 
@@ -1789,6 +1858,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         mode,
         firebaseUser,
         authLoading,
+        hasLiveGoogleToken,
         isSyncingPrivate: privateQuery.isFetching || savePrivateMutation.isPending,
         privateLoadError: privateQuery.error?.message ?? null,
         theme,
@@ -1813,6 +1883,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pwaNotificationsEnabled,
         setPwaNotificationsEnabled,
         switchToAuthenticated,
+        reconnectGoogleWorkspace,
         switchToDemo,
         resetDemoData,
         addMember,
